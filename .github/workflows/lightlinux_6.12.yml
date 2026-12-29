@@ -31,10 +31,11 @@ jobs:
 
       - name: Linux Kernel 6.12 (x86_64) indir ve derle
         run: |
-          mkdir -p build/kernel build/rootfs
-          curl -L https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o linux-6.12.tar.xz
-          tar -xf linux-6.12.tar.xz
-          cd linux-6.12
+          set -e
+          mkdir -p "${GITHUB_WORKSPACE}/build/kernel" "${GITHUB_WORKSPACE}/build/rootfs"
+          curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o "${GITHUB_WORKSPACE}/linux-6.12.tar.xz"
+          tar -xf "${GITHUB_WORKSPACE}/linux-6.12.tar.xz" -C "${GITHUB_WORKSPACE}"
+          cd "${GITHUB_WORKSPACE}/linux-6.12"
 
           make x86_64_defconfig
           ./scripts/config --enable CONFIG_SQUASHFS
@@ -49,22 +50,53 @@ jobs:
           ./scripts/config --enable CONFIG_VFAT_FS
           ./scripts/config --enable CONFIG_BLK_DEV_LOOP
           ./scripts/config --enable CONFIG_ISO9660_FS
+          ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
+          ./scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
+          ./scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
           ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
           make olddefconfig
 
-          make -j$(nproc) bzImage modules
+          set +e
+          make -j$(nproc) bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
+          BZ_RC=${PIPESTATUS[0]}
+          if [ "${BZ_RC}" -ne 0 ]; then
+            echo "--- ILK GERCEK HATALAR (bzImage) ---"
+            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-bzimage.log" | head -n 30
+            exit "${BZ_RC}"
+          fi
+
+          make -j$(nproc) modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
+          MOD_RC=${PIPESTATUS[0]}
+          if [ "${MOD_RC}" -ne 0 ]; then
+            echo "--- ILK GERCEK HATALAR (modules) ---"
+            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-modules.log" | head -n 30
+            exit "${MOD_RC}"
+          fi
+          set -e
+
           sudo make INSTALL_MOD_PATH="${GITHUB_WORKSPACE}/build/rootfs" modules_install
           cp arch/x86/boot/bzImage "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux"
+
+      - name: Kernel derleme loglarini sakla (hata olursa)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-logs
+          path: |
+            kernel-bzimage.log
+            kernel-modules.log
+          retention-days: 3
 
       - name: Arch Linux RootFS olustur ve AUR + lpm kur
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
+          set -e
           ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
           mkdir -p "${ROOTFS}"
 
-          curl -L https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o arch-bootstrap.tar.zst
-          sudo tar --zstd -xf arch-bootstrap.tar.zst -C "${GITHUB_WORKSPACE}/build/"
+          curl -fsSL https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
+          sudo tar --zstd -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${GITHUB_WORKSPACE}/build/"
           sudo rsync -a "${GITHUB_WORKSPACE}/build/root.x86_64/" "${ROOTFS}/"
           sudo rm -rf "${GITHUB_WORKSPACE}/build/root.x86_64"
 
@@ -79,7 +111,6 @@ jobs:
             DM_SERVICE="lightdm"
           fi
 
-          # lpm scriptini once hostta olustur, sonra rootfs'e kopyala (heredoc girinti derdi yok)
           cat <<'EOF' | sudo tee "${ROOTFS}/usr/local/bin/lpm" > /dev/null
           #!/bin/bash
           if [ "$1" = "install" ]; then
@@ -114,6 +145,7 @@ jobs:
           sudo mount --bind /proc "${ROOTFS}/proc"
           sudo mount --bind /sys "${ROOTFS}/sys"
           sudo mount --bind /dev "${ROOTFS}/dev"
+          trap 'sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true' EXIT
 
           sudo chroot "${ROOTFS}" /bin/bash -e -c "
             pacman-key --init
@@ -132,14 +164,14 @@ jobs:
             rm -rf /tmp/yay-bin
           "
 
-          sudo umount -lf "${ROOTFS}/dev" || true
-          sudo umount -lf "${ROOTFS}/sys" || true
-          sudo umount -lf "${ROOTFS}/proc" || true
+          sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" || true
+          trap - EXIT
 
       - name: SquashFS olustur ve Xorriso ile LightLinux ISO uret
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
+          set -e
           ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
           mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
 
