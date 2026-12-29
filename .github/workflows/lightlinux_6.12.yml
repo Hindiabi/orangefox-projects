@@ -397,11 +397,14 @@ jobs:
           trap cleanup_mounts EXIT
 
           sudo chroot "${ROOTFS}" /usr/bin/env DESKTOP_PKGS="${DE_PKGS}" DM_SVC="${DM_SERVICE}" /bin/bash -euo pipefail <<'CHROOT_EOF'
+          export DEBIAN_FRONTEND=noninteractive
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed base linux-firmware intel-ucode amd-ucode \
-            plymouth networkmanager sudo git base-devel nano vim bash-completion mesa ${DESKTOP_PKGS}
+          pacman -Syu --noconfirm --noprogressbar
+          pacman -S --noconfirm --noprogressbar --needed \
+            base linux-firmware intel-ucode amd-ucode \
+            plymouth networkmanager sudo git base-devel nano vim bash-completion \
+            mesa ${DESKTOP_PKGS}
 
           plymouth-set-default-theme -R lightlinux-spark || true
           systemctl enable NetworkManager || true
@@ -420,7 +423,7 @@ jobs:
 
           su - light -c 'rm -rf /tmp/yay-bin && git clone --depth=1 https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
           rm -rf /tmp/yay-bin
-          pacman -Scc --noconfirm
+          pacman -Scc --noconfirm --noprogressbar
           CHROOT_EOF
 
           cleanup_mounts
