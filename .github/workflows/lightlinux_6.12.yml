@@ -112,15 +112,27 @@ jobs:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
           set -euo pipefail
-          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
+          MOD_STAGE="${GITHUB_WORKSPACE}/build/rootfs/lib/modules"
+          BOOT_STAGE="${GITHUB_WORKSPACE}/build/bootstrap"
+          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs_final"
           THEME_DIR="${ROOTFS}/usr/share/plymouth/themes/lightlinux-spark"
           WALL_DIR="${ROOTFS}/usr/share/backgrounds/lightlinux"
-          mkdir -p "${ROOTFS}/usr/local/bin" "${THEME_DIR}" "${WALL_DIR}"
+
+          rm -rf "${BOOT_STAGE}" "${ROOTFS}"
+          mkdir -p "${BOOT_STAGE}" "${ROOTFS}" "${ROOTFS}/usr/local/bin" "${THEME_DIR}" "${WALL_DIR}"
 
           curl -fsSL https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
-          sudo tar --zstd -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${GITHUB_WORKSPACE}/build/"
-          sudo rsync -a "${GITHUB_WORKSPACE}/build/root.x86_64/" "${ROOTFS}/"
-          sudo rm -rf "${GITHUB_WORKSPACE}/build/root.x86_64" "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
+          sudo tar --zstd --warning=no-unknown-keyword -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${BOOT_STAGE}"
+          sudo rsync -a "${BOOT_STAGE}/root.x86_64/" "${ROOTFS}/"
+          sudo rm -rf "${BOOT_STAGE}" "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
+
+          if [ -d "${MOD_STAGE}" ]; then
+            sudo mkdir -p "${ROOTFS}/usr/lib/modules"
+            sudo rsync -a "${MOD_STAGE}/" "${ROOTFS}/usr/lib/modules/"
+          fi
+
+          sudo rm -rf "${GITHUB_WORKSPACE}/build/rootfs"
+          sudo ln -sfn "${ROOTFS}" "${GITHUB_WORKSPACE}/build/rootfs"
 
           sudo cp /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
           sudo sed -i 's/^#Server/Server/' "${ROOTFS}/etc/pacman.d/mirrorlist"
@@ -256,7 +268,6 @@ jobs:
               with open(path, "wb") as f:
                   f.write(png)
 
-          # 1) Parilti ikonu (128x128)
           size = 128
           cx = cy = (size - 1) / 2.0
           buf = bytearray(size * size * 4)
@@ -278,7 +289,6 @@ jobs:
                   buf[idx + 3] = int(max(0.0, min(1.0, intensity)) * 255)
           write_png(os.environ["THEME_DIR"] + "/spark.png", size, size, buf)
 
-          # 2) Hafif Isik Duvar Kagidi (1280x720 - hizli uretim, tum ekranlara olceklenir)
           w, h = 1280, 720
           wbuf = bytearray(w * h * 4)
           for y in range(h):
@@ -421,7 +431,7 @@ jobs:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
           set -euo pipefail
-          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
+          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs_final"
           ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
           mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
 
