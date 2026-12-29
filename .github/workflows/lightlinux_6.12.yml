@@ -396,12 +396,18 @@ jobs:
           }
           trap cleanup_mounts EXIT
 
-          sudo chroot "${ROOTFS}" /usr/bin/env DESKTOP_PKGS="${DE_PKGS}" DM_SVC="${DM_SERVICE}" /bin/bash -euo pipefail <<'CHROOT_EOF'
-          export DEBIAN_FRONTEND=noninteractive
+          sudo chroot "${ROOTFS}" /usr/bin/env DESKTOP_PKGS="${DE_PKGS}" DM_SVC="${DM_SERVICE}" /bin/bash -euxo pipefail <<'CHROOT_EOF'
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --noprogressbar
-          pacman -S --noconfirm --noprogressbar --needed \
+
+          # Once keyring ve veritabanini tazele
+          yes | pacman -Sy --noconfirm --noprogressbar archlinux-keyring
+
+          # Sistem guncellemesi (onay beklerse stdin'e Y ver)
+          yes | pacman -Su --noconfirm --noprogressbar
+
+          # Temel + masaustu paketleri
+          yes | pacman -S --noconfirm --noprogressbar --needed \
             base linux-firmware intel-ucode amd-ucode \
             plymouth networkmanager sudo git base-devel nano vim bash-completion \
             mesa ${DESKTOP_PKGS}
