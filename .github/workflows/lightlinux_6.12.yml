@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y \
             curl zstd tar xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin \
             mtools dosfstools build-essential bc bison flex libssl-dev libelf-dev \
-            ncurses-dev dwarves cpio rsync git
+            ncurses-dev dwarves cpio rsync git python3
 
       - name: Linux Kernel 6.12 (x86_64) indir ve derle
         run: |
@@ -37,6 +37,16 @@ jobs:
           curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o "${GITHUB_WORKSPACE}/linux-6.12.tar.xz"
           tar -xf "${GITHUB_WORKSPACE}/linux-6.12.tar.xz" -C "${GITHUB_WORKSPACE}"
           cd "${GITHUB_WORKSPACE}/linux-6.12"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          stub_mk = Path("drivers/firmware/efi/libstub/Makefile")
+          text = stub_mk.read_text(encoding="utf-8")
+          if "-std=gnu17" not in text:
+              text += "\nKBUILD_CFLAGS += -std=gnu17\n"
+              stub_mk.write_text(text, encoding="utf-8")
+          PY
 
           make x86_64_defconfig
           ./scripts/config --disable CONFIG_WERROR
@@ -58,17 +68,18 @@ jobs:
           ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
           make olddefconfig
 
-          KCFLAGS_FIX="-Wno-error=unterminated-string-initialization"
+          KCFLAGS_FIX="-std=gnu17 -Wno-error=unterminated-string-initialization"
+          HOSTCFLAGS_FIX="-std=gnu17"
 
           set +e
-          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
           BZ_RC=${PIPESTATUS[0]}
           if [ "${BZ_RC}" -ne 0 ]; then
             grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-bzimage.log" | head -n 30 || true
             exit "${BZ_RC}"
           fi
 
-          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
           MOD_RC=${PIPESTATUS[0]}
           if [ "${MOD_RC}" -ne 0 ]; then
             grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-modules.log" | head -n 30 || true
@@ -91,13 +102,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Arch Linux RootFS olustur, mikrokod + AUR + lpm kur
+      - name: Arch Linux RootFS olustur, mikrokod + Plymouth animasyon + AUR + lpm kur
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
           set -euo pipefail
           ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
-          mkdir -p "${ROOTFS}/usr/local/bin"
+          THEME_DIR="${ROOTFS}/usr/share/plymouth/themes/lightlinux-spark"
+          mkdir -p "${ROOTFS}/usr/local/bin" "${THEME_DIR}"
 
           curl -fsSL https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
           sudo tar --zstd -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${GITHUB_WORKSPACE}/build/"
@@ -140,6 +152,129 @@ jobs:
           LPM_EOF
           sudo chmod 755 "${ROOTFS}/usr/local/bin/lpm"
 
+          cat <<'PLY_THEME' | sudo tee "${THEME_DIR}/lightlinux-spark.plymouth" >/dev/null
+          [Plymouth Theme]
+          Name=LightLinux Spark
+          Description=Parilti alttan donerek ortaya gelir, LightLinux ve by Struct_Tech7 belirir
+          ModuleName=script
+
+          [script]
+          ImageDir=/usr/share/plymouth/themes/lightlinux-spark
+          ScriptFile=/usr/share/plymouth/themes/lightlinux-spark/lightlinux-spark.script
+          PLY_THEME
+
+          cat <<'PLY_SCRIPT' | sudo tee "${THEME_DIR}/lightlinux-spark.script" >/dev/null
+          Window.SetBackgroundTopColor(0.05, 0.06, 0.12);
+          Window.SetBackgroundBottomColor(0.11, 0.09, 0.22);
+
+          screen_w = Window.GetWidth();
+          screen_h = Window.GetHeight();
+          center_x = screen_w / 2;
+          center_y = screen_h / 2;
+
+          spark_base = Image("spark.png");
+          title_img = Image.Text("LightLinux", 1.0, 0.96, 0.72, 1, "Sans Bold 44");
+          credit_img = Image.Text("by Struct_Tech7", 0.78, 0.86, 1.0, 1, "Sans 20");
+
+          spark_sprite = Sprite();
+          title_sprite = Sprite(title_img);
+          credit_sprite = Sprite(credit_img);
+
+          title_sprite.SetPosition(center_x - title_img.GetWidth() / 2, center_y - title_img.GetHeight() / 2 - 10, 15);
+          title_sprite.SetOpacity(0);
+
+          credit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 42, 15);
+          credit_sprite.SetOpacity(0);
+
+          progress = 0;
+          snap_done = 0;
+          angle = 0;
+
+          fun refresh_callback() {
+            if (progress < 1.0) {
+              progress += 0.014;
+              if (progress > 1.0) progress = 1.0;
+
+              ease = 1.0 - (1.0 - progress) * (1.0 - progress) * (1.0 - progress);
+              start_y = screen_h + 60;
+              cur_y = start_y + (center_y - start_y) * ease;
+              angle += 0.22;
+
+              scale = 0.75 + 0.45 * Math.Sin(progress * 3.14159);
+              rotated = spark_base.Rotate(angle);
+              scaled = rotated.Scale(rotated.GetWidth() * scale, rotated.GetHeight() * scale);
+
+              spark_sprite.SetImage(scaled);
+              spark_sprite.SetPosition(center_x - scaled.GetWidth() / 2, cur_y - scaled.GetHeight() / 2, 20);
+              spark_sprite.SetOpacity(1.0);
+            } else {
+              if (!snap_done) {
+                snap_done = 1;
+                spark_sprite.SetOpacity(0);
+                title_sprite.SetOpacity(1.0);
+              }
+
+              pulse = 0.82 + 0.18 * Math.Sin(angle * 0.45);
+              angle += 0.08;
+              title_sprite.SetOpacity(pulse);
+
+              credit_alpha = Math.Min(1.0, (angle - 10.0) / 18.0);
+              if (credit_alpha > 0) {
+                credit_bob = Math.Sin(angle * 0.35) * 4.0;
+                credit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 44 + credit_bob, 15);
+                credit_sprite.SetOpacity(credit_alpha);
+              }
+            }
+          }
+
+          Plymouth.SetRefreshFunction(refresh_callback);
+          PLY_SCRIPT
+
+          python3 - <<'PY'
+          import math, os, struct, zlib
+
+          out_path = os.environ["THEME_DIR"] + "/spark.png"
+          size = 128
+          cx = cy = (size - 1) / 2.0
+
+          def write_png(path, w, h, rgba):
+              def chunk(tag, data):
+                  crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  row = rgba[y * w * 4 : (y + 1) * w * 4]
+                  raw.extend(row)
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+              idat = zlib.compress(bytes(raw), level=9)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          buf = bytearray(size * size * 4)
+          for y in range(size):
+              for x in range(size):
+                  dx = (x - cx) / (size * 0.5)
+                  dy = (y - cy) / (size * 0.5)
+                  r = math.hypot(dx, dy)
+                  theta = math.atan2(dy, dx)
+                  # 4-kollu parilti (starburst) profili
+                  star = (0.5 + 0.5 * math.cos(4 * theta)) ** 3.2
+                  ray = math.exp(-((r / (0.22 + 0.72 * star)) ** 2.4))
+                  core = math.exp(-((r / 0.18) ** 2))
+                  glow = math.exp(-((r / 0.55) ** 2)) * 0.35
+                  intensity = min(1.0, ray * 0.9 + core + glow)
+                  alpha = int(max(0.0, min(1.0, intensity)) * 255)
+                  idx = (y * size + x) * 4
+                  buf[idx] = 255
+                  buf[idx + 1] = int(232 + 23 * core)
+                  buf[idx + 2] = int(150 + 105 * core)
+                  buf[idx + 3] = alpha
+
+          write_png(out_path, size, size, buf)
+          PY
+
           sudo mount --bind /proc "${ROOTFS}/proc"
           sudo mount --bind /sys "${ROOTFS}/sys"
           sudo mount --bind /dev "${ROOTFS}/dev"
@@ -162,8 +297,9 @@ jobs:
           pacman-key --populate archlinux
           pacman -Syu --noconfirm
           pacman -S --noconfirm --needed base linux-firmware intel-ucode amd-ucode \
-            networkmanager sudo git base-devel nano vim bash-completion mesa ${DESKTOP_PKGS}
+            plymouth networkmanager sudo git base-devel nano vim bash-completion mesa ${DESKTOP_PKGS}
 
+          plymouth-set-default-theme -R lightlinux-spark || true
           systemctl enable NetworkManager || true
           systemctl enable "${DM_SVC}" || true
 
@@ -218,7 +354,7 @@ jobs:
           set default=0
 
           menuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {
-              linux /boot/vmlinuz boot=live quiet splash
+              linux /boot/vmlinuz boot=live quiet splash plymouth.enable=1
               ${INITRD_LINE}
           }
           EOF
