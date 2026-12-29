@@ -543,7 +543,7 @@ jobs:
 
           cp /bin/busybox "${INITRD_DIR}/bin/busybox"
           chmod 755 "${INITRD_DIR}/bin/busybox"
-          chroot "${INITRD_DIR}" /bin/busybox --install -s /bin
+          sudo chroot "${INITRD_DIR}" /bin/busybox --install -s /bin
 
           cat <<'INIT_EOF' > "${INITRD_DIR}/init"
           #!/bin/sh
