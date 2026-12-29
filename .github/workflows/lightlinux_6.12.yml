@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y \
             curl zstd tar xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin \
             mtools dosfstools build-essential bc bison flex libssl-dev libelf-dev \
-            ncurses-dev dwarves cpio rsync git python3
+            ncurses-dev dwarves cpio rsync git python3 busybox-static gzip
 
       - name: Linux Kernel 6.12 (x86_64) indir ve derle
         run: |
@@ -56,18 +56,80 @@ jobs:
           make x86_64_defconfig
           ./scripts/config --disable CONFIG_WERROR
           ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
+
+          # Live ISO + SquashFS + OverlayFS + Initramfs
+          ./scripts/config --enable CONFIG_BLK_DEV_INITRD
+          ./scripts/config --enable CONFIG_RD_GZIP
+          ./scripts/config --enable CONFIG_TMPFS
           ./scripts/config --enable CONFIG_SQUASHFS
           ./scripts/config --enable CONFIG_SQUASHFS_XZ
           ./scripts/config --enable CONFIG_SQUASHFS_ZSTD
           ./scripts/config --enable CONFIG_OVERLAY_FS
           ./scripts/config --enable CONFIG_DEVTMPFS
           ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT
-          ./scripts/config --enable CONFIG_DRM
-          ./scripts/config --enable CONFIG_DRM_FBDEV_EMULATION
           ./scripts/config --enable CONFIG_EXT4_FS
           ./scripts/config --enable CONFIG_VFAT_FS
           ./scripts/config --enable CONFIG_BLK_DEV_LOOP
           ./scripts/config --enable CONFIG_ISO9660_FS
+          ./scripts/config --enable CONFIG_NLS_CODEPAGE_437
+          ./scripts/config --enable CONFIG_NLS_ISO8859_1
+          ./scripts/config --enable CONFIG_NLS_UTF8
+
+          # CD/ISO, SATA, USB ve VM (QEMU/KVM/VirtualBox) disk suruculeri
+          ./scripts/config --enable CONFIG_BLK_DEV_SD
+          ./scripts/config --enable CONFIG_BLK_DEV_SR
+          ./scripts/config --enable CONFIG_ATA
+          ./scripts/config --enable CONFIG_ATA_PIIX
+          ./scripts/config --enable CONFIG_SATA_AHCI
+          ./scripts/config --enable CONFIG_USB
+          ./scripts/config --enable CONFIG_USB_XHCI_HCD
+          ./scripts/config --enable CONFIG_USB_EHCI_HCD
+          ./scripts/config --enable CONFIG_USB_STORAGE
+          ./scripts/config --enable CONFIG_USB_UAS
+          ./scripts/config --enable CONFIG_VIRTIO
+          ./scripts/config --enable CONFIG_VIRTIO_PCI
+          ./scripts/config --enable CONFIG_VIRTIO_BLK
+          ./scripts/config --enable CONFIG_VIRTIO_SCSI
+
+          # Wi-Fi ve Ethernet suruculeri
+          ./scripts/config --module CONFIG_CFG80211
+          ./scripts/config --module CONFIG_MAC80211
+          ./scripts/config --enable CONFIG_WLAN
+          ./scripts/config --module CONFIG_IWLWIFI
+          ./scripts/config --module CONFIG_IWLMVM
+          ./scripts/config --module CONFIG_ATH9K
+          ./scripts/config --module CONFIG_ATH10K
+          ./scripts/config --module CONFIG_ATH11K
+          ./scripts/config --module CONFIG_RTW88
+          ./scripts/config --module CONFIG_RTW89
+          ./scripts/config --module CONFIG_BRCMFMAC
+          ./scripts/config --module CONFIG_E1000E
+          ./scripts/config --module CONFIG_R8169
+
+          # Ses (Hoparlor, Kulaklik, HDMI, Modern Intel/AMD SOF)
+          ./scripts/config --enable CONFIG_SOUND
+          ./scripts/config --module CONFIG_SND
+          ./scripts/config --module CONFIG_SND_HDA_INTEL
+          ./scripts/config --module CONFIG_SND_HDA_CODEC_REALTEK
+          ./scripts/config --module CONFIG_SND_HDA_CODEC_HDMI
+          ./scripts/config --module CONFIG_SND_HDA_GENERIC
+          ./scripts/config --module CONFIG_SND_SOC
+          ./scripts/config --enable CONFIG_SND_SOC_SOF_TOPLEVEL
+          ./scripts/config --enable CONFIG_SND_SOC_SOF_INTEL_TOPLEVEL
+
+          # Ekran / DRM / Framebuffer ve GPU (Intel, AMD, NVIDIA Nouveau)
+          ./scripts/config --enable CONFIG_DRM
+          ./scripts/config --enable CONFIG_DRM_FBDEV_EMULATION
+          ./scripts/config --enable CONFIG_DRM_BOCHS
+          ./scripts/config --enable CONFIG_DRM_VIRTIO_GPU
+          ./scripts/config --enable CONFIG_DRM_VMWGFX
+          ./scripts/config --enable CONFIG_FB_EFI
+          ./scripts/config --enable CONFIG_SYSFB_SIMPLEFB
+          ./scripts/config --module CONFIG_DRM_I915
+          ./scripts/config --module CONFIG_DRM_AMDGPU
+          ./scripts/config --module CONFIG_DRM_RADEON
+          ./scripts/config --module CONFIG_DRM_NOUVEAU
+
           ./scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
           ./scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
           ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
@@ -323,12 +385,18 @@ jobs:
           write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
           PY
 
-          # Masaustu paketleri ve ozel tema ayarlari
+          # Masaustu paketleri, ozel tema ve live autologin ayarlari
           if [ "${DESKTOP}" = "kde" ]; then
             DE_PKGS="plasma-meta konsole dolphin sddm xorg-server breeze breeze-icons"
             DM_SERVICE="sddm"
 
-            sudo mkdir -p "${ROOTFS}/usr/share/color-schemes" "${ROOTFS}/etc/skel/.config"
+            sudo mkdir -p "${ROOTFS}/usr/share/color-schemes" "${ROOTFS}/etc/skel/.config" "${ROOTFS}/etc/sddm.conf.d"
+            cat <<'SDDM_AUTO' | sudo tee "${ROOTFS}/etc/sddm.conf.d/autologin.conf" >/dev/null
+          [Autologin]
+          User=light
+          Session=plasma
+          SDDM_AUTO
+
             cat <<'KDE_COLOR' | sudo tee "${ROOTFS}/usr/share/color-schemes/LightLinuxGlow.colors" >/dev/null
           [General]
           ColorScheme=LightLinuxGlow
@@ -376,7 +444,14 @@ jobs:
             DE_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter xorg-server papirus-icon-theme arc-gtk-theme"
             DM_SERVICE="lightdm"
 
-            sudo mkdir -p "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml"
+            sudo mkdir -p "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml" "${ROOTFS}/etc/lightdm/lightdm.conf.d"
+            cat <<'LIGHTDM_AUTO' | sudo tee "${ROOTFS}/etc/lightdm/lightdm.conf.d/50-autologin.conf" >/dev/null
+          [Seat:*]
+          autologin-user=light
+          autologin-user-timeout=0
+          user-session=xfce
+          LIGHTDM_AUTO
+
             cat <<'XFCE_SETTINGS' | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" >/dev/null
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xsettings" version="1.0">
@@ -424,14 +499,18 @@ jobs:
           # Sistem guncellemesi (dosya cakismasinda takilmamasi icin --overwrite)
           pacman -Su --noconfirm --noprogressbar --disable-download-timeout --overwrite '*'
 
-          # Temel + masaustu paketleri
+          # Temel + Wi-Fi/BT + Ses (PipeWire/SOF) + GPU + Masaustu paketleri
           pacman -S --noconfirm --noprogressbar --disable-download-timeout --needed \
-            base linux-firmware intel-ucode amd-ucode \
-            plymouth networkmanager sudo git base-devel nano vim bash-completion \
-            mesa ${DESKTOP_PKGS}
+            base linux-firmware sof-firmware intel-ucode amd-ucode \
+            plymouth networkmanager wpa_supplicant iwd bluez bluez-utils \
+            pipewire pipewire-alsa pipewire-pulse pipewire-jack wireplumber alsa-utils \
+            mesa vulkan-intel vulkan-radeon vulkan-nouveau intel-media-driver \
+            sudo git base-devel nano vim bash-completion \
+            ${DESKTOP_PKGS}
 
           plymouth-set-default-theme -R lightlinux-spark || true
           systemctl enable NetworkManager || true
+          systemctl enable bluetooth || true
           systemctl enable "${DM_SVC}" || true
 
           echo "LightLinux" > /etc/hostname
@@ -452,6 +531,78 @@ jobs:
 
           cleanup_mounts
           trap - EXIT
+
+      - name: Live initramfs (SquashFS + OverlayFS) olustur
+        run: |
+          set -euo pipefail
+          INITRD_DIR="${GITHUB_WORKSPACE}/build/initramfs"
+          ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
+          rm -rf "${INITRD_DIR}"
+          mkdir -p "${INITRD_DIR}"/{bin,sbin,etc,proc,sys,dev,run,mnt/media,mnt/squash,mnt/overlay,mnt/newroot}
+          mkdir -p "${ISO_DIR}/boot"
+
+          cp /bin/busybox "${INITRD_DIR}/bin/busybox"
+          chmod 755 "${INITRD_DIR}/bin/busybox"
+          chroot "${INITRD_DIR}" /bin/busybox --install -s /bin
+
+          cat <<'INIT_EOF' > "${INITRD_DIR}/init"
+          #!/bin/sh
+          export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev
+
+          echo "LightLinux initramfs baslatiliyor..."
+
+          FOUND=""
+          for i in $(seq 1 30); do
+            for dev in /dev/sr* /dev/sd* /dev/nvme* /dev/vd*; do
+              [ -b "$dev" ] || continue
+              if mount -o ro "$dev" /mnt/media 2>/dev/null; then
+                if [ -f /mnt/media/live/filesystem.squashfs ]; then
+                  FOUND="$dev"
+                  break 2
+                fi
+                umount /mnt/media 2>/dev/null || true
+              fi
+            done
+            sleep 0.5
+          done
+
+          if [ -z "$FOUND" ]; then
+            echo "HATA: /live/filesystem.squashfs iceren medya bulunamadi!"
+            exec /bin/sh
+          fi
+
+          echo "Live medya bulundu: $FOUND"
+
+          mount -t squashfs -o ro,loop /mnt/media/live/filesystem.squashfs /mnt/squash || {
+            echo "HATA: filesystem.squashfs baglanamadi!"
+            exec /bin/sh
+          }
+
+          mount -t tmpfs tmpfs /mnt/overlay
+          mkdir -p /mnt/overlay/upper /mnt/overlay/work
+
+          mount -t overlay overlay \
+            -o lowerdir=/mnt/squash,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work \
+            /mnt/newroot || {
+            echo "HATA: overlayfs baglanamadi!"
+            exec /bin/sh
+          }
+
+          mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run /mnt/newroot/mnt/live
+          mount --move /proc /mnt/newroot/proc
+          mount --move /sys /mnt/newroot/sys
+          mount --move /dev /mnt/newroot/dev
+          mount --move /mnt/media /mnt/newroot/mnt/live
+
+          exec switch_root /mnt/newroot /sbin/init
+          INIT_EOF
+          chmod 755 "${INITRD_DIR}/init"
+
+          (cd "${INITRD_DIR}" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "${ISO_DIR}/boot/initrd.img")
 
       - name: SquashFS olustur ve Xorriso ile LightLinux ISO uret
         env:
@@ -476,18 +627,19 @@ jobs:
             -comp zstd -Xcompression-level 6 \
             -e proc sys dev run tmp var/cache/pacman/pkg
 
-          if [ -n "${UCODE_ARGS}" ]; then
-            INITRD_LINE="initrd${UCODE_ARGS}"
-          else
-            INITRD_LINE="# mikrokod bulunamadi"
-          fi
+          INITRD_LINE="initrd${UCODE_ARGS} /boot/initrd.img"
 
           cat <<EOF > "${ISO_DIR}/boot/grub/grub.cfg"
           set timeout=5
           set default=0
 
           menuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {
-              linux /boot/vmlinuz boot=live quiet splash plymouth.enable=1
+              linux /boot/vmlinuz quiet splash plymouth.enable=1
+              ${INITRD_LINE}
+          }
+
+          menuentry "LightLinux (Guvenli / Metin Modu)" {
+              linux /boot/vmlinuz
               ${INITRD_LINE}
           }
           EOF
