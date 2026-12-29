@@ -6,11 +6,11 @@ on:
       desktop:
         description: "Masaustu Ortami (light = isik temali)"
         required: true
-        default: "xfce"
+        default: "kde"
         type: choice
         options:
-          - xfce
           - kde
+          - xfce
 
 jobs:
   build-lightlinux:
@@ -23,6 +23,7 @@ jobs:
 
       - name: Gerekli host araclarini kur
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             curl zstd tar xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin \
@@ -31,13 +32,15 @@ jobs:
 
       - name: Linux Kernel 6.12 (x86_64) indir ve derle
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p "${GITHUB_WORKSPACE}/build/kernel" "${GITHUB_WORKSPACE}/build/rootfs"
           curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o "${GITHUB_WORKSPACE}/linux-6.12.tar.xz"
           tar -xf "${GITHUB_WORKSPACE}/linux-6.12.tar.xz" -C "${GITHUB_WORKSPACE}"
           cd "${GITHUB_WORKSPACE}/linux-6.12"
 
           make x86_64_defconfig
+          ./scripts/config --disable CONFIG_WERROR
+          ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
           ./scripts/config --enable CONFIG_SQUASHFS
           ./scripts/config --enable CONFIG_SQUASHFS_XZ
           ./scripts/config --enable CONFIG_SQUASHFS_ZSTD
@@ -50,26 +53,25 @@ jobs:
           ./scripts/config --enable CONFIG_VFAT_FS
           ./scripts/config --enable CONFIG_BLK_DEV_LOOP
           ./scripts/config --enable CONFIG_ISO9660_FS
-          ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
           ./scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
           ./scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
           ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
           make olddefconfig
 
+          KCFLAGS_FIX="-Wno-error=unterminated-string-initialization"
+
           set +e
-          make -j$(nproc) bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
           BZ_RC=${PIPESTATUS[0]}
           if [ "${BZ_RC}" -ne 0 ]; then
-            echo "--- ILK GERCEK HATALAR (bzImage) ---"
-            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-bzimage.log" | head -n 30
+            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-bzimage.log" | head -n 30 || true
             exit "${BZ_RC}"
           fi
 
-          make -j$(nproc) modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
           MOD_RC=${PIPESTATUS[0]}
           if [ "${MOD_RC}" -ne 0 ]; then
-            echo "--- ILK GERCEK HATALAR (modules) ---"
-            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-modules.log" | head -n 30
+            grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-modules.log" | head -n 30 || true
             exit "${MOD_RC}"
           fi
           set -e
@@ -77,31 +79,75 @@ jobs:
           sudo make INSTALL_MOD_PATH="${GITHUB_WORKSPACE}/build/rootfs" modules_install
           cp arch/x86/boot/bzImage "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux"
 
-      - name: Kernel derleme loglarini sakla (hata olursa)
+          cd "${GITHUB_WORKSPACE}"
+          rm -rf linux-6.12 linux-6.12.tar.xz
+
+      - name: Kernel derleme loglarini sakla
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-build-logs
-          path: |
-            kernel-bzimage.log
-            kernel-modules.log
+          path: kernel-*.log
+          if-no-files-found: ignore
           retention-days: 3
 
-      - name: Arch Linux RootFS olustur ve AUR + lpm kur
+      - name: Arch Linux RootFS olustur, mikrokod + AUR + lpm kur
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
-          set -e
+          set -euo pipefail
           ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
-          mkdir -p "${ROOTFS}"
+          mkdir -p "${ROOTFS}/usr/local/bin"
 
           curl -fsSL https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
           sudo tar --zstd -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${GITHUB_WORKSPACE}/build/"
           sudo rsync -a "${GITHUB_WORKSPACE}/build/root.x86_64/" "${ROOTFS}/"
-          sudo rm -rf "${GITHUB_WORKSPACE}/build/root.x86_64"
+          sudo rm -rf "${GITHUB_WORKSPACE}/build/root.x86_64" "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
 
           sudo cp /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
           sudo sed -i 's/^#Server/Server/' "${ROOTFS}/etc/pacman.d/mirrorlist"
+
+          cat <<'LPM_EOF' | sudo tee "${ROOTFS}/usr/local/bin/lpm" >/dev/null
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cmd="${1:-}"
+          case "${cmd}" in
+            install)
+              shift
+              [ "$#" -gt 0 ] || { echo "Kullanim: lpm install <paket>"; exit 1; }
+              if [ "$(id -u)" -eq 0 ]; then
+                su - light -c "yay -S --noconfirm $*"
+              else
+                yay -S --noconfirm "$@"
+              fi
+              ;;
+            update)
+              if [ "$(id -u)" -eq 0 ]; then
+                su - light -c "yay -Syu --noconfirm"
+              else
+                yay -Syu --noconfirm
+              fi
+              ;;
+            remove)
+              shift
+              [ "$#" -gt 0 ] || { echo "Kullanim: lpm remove <paket>"; exit 1; }
+              sudo pacman -Rns --noconfirm "$@"
+              ;;
+            *)
+              echo "LightLinux lpm: install | update | remove"
+              ;;
+          esac
+          LPM_EOF
+          sudo chmod 755 "${ROOTFS}/usr/local/bin/lpm"
+
+          sudo mount --bind /proc "${ROOTFS}/proc"
+          sudo mount --bind /sys "${ROOTFS}/sys"
+          sudo mount --bind /dev "${ROOTFS}/dev"
+
+          cleanup_mounts() {
+            sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true
+          }
+          trap cleanup_mounts EXIT
 
           if [ "${DESKTOP}" = "kde" ]; then
             DE_PKGS="plasma-meta konsole dolphin sddm xorg-server"
@@ -111,74 +157,71 @@ jobs:
             DM_SERVICE="lightdm"
           fi
 
-          cat <<'EOF' | sudo tee "${ROOTFS}/usr/local/bin/lpm" > /dev/null
-          #!/bin/bash
-          if [ "$1" = "install" ]; then
-            shift
-            if [ -z "$1" ]; then
-              echo "Kullanim: lpm install <paket-adi>"
-              exit 1
-            fi
-            if [ "$(id -u)" -eq 0 ]; then
-              su - light -c "yay -S --noconfirm $*"
-            else
-              yay -S --noconfirm "$@"
-            fi
-          elif [ "$1" = "update" ]; then
-            if [ "$(id -u)" -eq 0 ]; then
-              su - light -c "yay -Syu --noconfirm"
-            else
-              yay -Syu --noconfirm
-            fi
-          elif [ "$1" = "remove" ]; then
-            shift
-            sudo pacman -Rns --noconfirm "$@"
-          else
-            echo "LightLinux lpm kullanimi:"
-            echo "  lpm install <paket>   (Arch + AUR)"
-            echo "  lpm update            (Sistem + AUR guncelleme)"
-            echo "  lpm remove <paket>    (Paket kaldirma)"
-          fi
-          EOF
-          sudo chmod +x "${ROOTFS}/usr/local/bin/lpm"
+          sudo chroot "${ROOTFS}" /usr/bin/env DESKTOP_PKGS="${DE_PKGS}" DM_SVC="${DM_SERVICE}" /bin/bash -euo pipefail <<'CHROOT_EOF'
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base linux-firmware intel-ucode amd-ucode \
+            networkmanager sudo git base-devel nano vim bash-completion mesa ${DESKTOP_PKGS}
 
-          sudo mount --bind /proc "${ROOTFS}/proc"
-          sudo mount --bind /sys "${ROOTFS}/sys"
-          sudo mount --bind /dev "${ROOTFS}/dev"
-          trap 'sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true' EXIT
+          systemctl enable NetworkManager || true
+          systemctl enable "${DM_SVC}" || true
 
-          sudo chroot "${ROOTFS}" /bin/bash -e -c "
-            pacman-key --init
-            pacman-key --populate archlinux
-            pacman -Syu --noconfirm
-            pacman -S --noconfirm base linux-firmware networkmanager sudo git base-devel nano vim bash-completion mesa ${DE_PKGS}
-            systemctl enable NetworkManager
-            systemctl enable ${DM_SERVICE}
-            echo 'LightLinux' > /etc/hostname
-            printf 'NAME=\"LightLinux\"\nPRETTY_NAME=\"LightLinux (Isik)\"\nID=lightlinux\nID_LIKE=arch\nANSI_COLOR=\"1;33\"\n' > /etc/os-release
-            useradd -m -G wheel -s /bin/bash light
-            echo 'light:light' | chpasswd
-            echo 'root:light' | chpasswd
-            echo '%wheel ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/wheel
-            su - light -c 'git clone https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
-            rm -rf /tmp/yay-bin
-          "
+          echo "LightLinux" > /etc/hostname
+          printf 'NAME="LightLinux"\nPRETTY_NAME="LightLinux (Isik)"\nID=lightlinux\nID_LIKE=arch\nANSI_COLOR="1;33"\n' > /etc/os-release
 
-          sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" || true
+          id -u light >/dev/null 2>&1 || useradd -m -G wheel -s /bin/bash light
+          echo "light:light" | chpasswd
+          echo "root:light" | chpasswd
+          echo "%wheel ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/wheel
+          chmod 440 /etc/sudoers.d/wheel
+
+          su - light -c 'rm -rf /tmp/yay-bin && git clone --depth=1 https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
+          rm -rf /tmp/yay-bin
+          pacman -Scc --noconfirm
+          CHROOT_EOF
+
+          cleanup_mounts
           trap - EXIT
 
       - name: SquashFS olustur ve Xorriso ile LightLinux ISO uret
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
-          set -e
+          set -euo pipefail
+          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
           ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
           mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
 
           cp "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux" "${ISO_DIR}/boot/vmlinuz"
-          sudo mksquashfs "${GITHUB_WORKSPACE}/build/rootfs" "${ISO_DIR}/live/filesystem.squashfs" -comp zstd -Xcompression-level 6
 
-          printf 'set timeout=5\nset default=0\n\nmenuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {\n    linux /boot/vmlinuz boot=live quiet splash\n}\n' > "${ISO_DIR}/boot/grub/grub.cfg"
+          UCODE_ARGS=""
+          for img in intel-ucode.img amd-ucode.img; do
+            if [ -f "${ROOTFS}/boot/${img}" ]; then
+              cp "${ROOTFS}/boot/${img}" "${ISO_DIR}/boot/${img}"
+              UCODE_ARGS="${UCODE_ARGS} /boot/${img}"
+            fi
+          done
+
+          sudo mksquashfs "${ROOTFS}" "${ISO_DIR}/live/filesystem.squashfs" \
+            -comp zstd -Xcompression-level 6 \
+            -e proc sys dev run tmp var/cache/pacman/pkg
+
+          if [ -n "${UCODE_ARGS}" ]; then
+            INITRD_LINE="initrd${UCODE_ARGS}"
+          else
+            INITRD_LINE="# mikrokod bulunamadi"
+          fi
+
+          cat <<EOF > "${ISO_DIR}/boot/grub/grub.cfg"
+          set timeout=5
+          set default=0
+
+          menuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {
+              linux /boot/vmlinuz boot=live quiet splash
+              ${INITRD_LINE}
+          }
+          EOF
 
           grub-mkrescue -o "${GITHUB_WORKSPACE}/LightLinux-6.12-${DESKTOP}-x86_64.iso" \
             "${ISO_DIR}" \
