@@ -4,21 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       desktop:
-        description: "Masaustu Ortami (kde = isik temali, xfce = minimal)"
+        description: "Masaustu Ortami (light = isik temali)"
         required: true
         default: "kde"
         type: choice
         options:
           - kde
           - xfce
-      cores:
-        description: "Kernel derleme cekirdek sayisi (6 veya 8 onerilir)"
-        required: true
-        default: "8"
-        type: choice
-        options:
-          - "6"
-          - "8"
 
 jobs:
   build-lightlinux:
@@ -36,29 +28,32 @@ jobs:
           sudo apt-get install -y \
             curl zstd tar xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin \
             mtools dosfstools build-essential bc bison flex libssl-dev libelf-dev \
-            ncurses-dev dwarves cpio rsync git gcc-14 g++-14
+            ncurses-dev dwarves cpio rsync git python3
 
       - name: Linux Kernel 6.12 (x86_64) indir ve derle
-        env:
-          CORES: ${{ github.event.inputs.cores }}
         run: |
           set -euo pipefail
           mkdir -p "${GITHUB_WORKSPACE}/build/kernel" "${GITHUB_WORKSPACE}/build/rootfs"
-          SRC_DIR="${GITHUB_WORKSPACE}/linux-6.12"
-
           curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o "${GITHUB_WORKSPACE}/linux-6.12.tar.xz"
           tar -xf "${GITHUB_WORKSPACE}/linux-6.12.tar.xz" -C "${GITHUB_WORKSPACE}"
-          cd "${SRC_DIR}"
+          cd "${GITHUB_WORKSPACE}/linux-6.12"
 
-          if command -v gcc-14 >/dev/null 2>&1; then
-            CC_BIN="gcc-14"
-            HOSTCC_BIN="gcc-14"
-          else
-            CC_BIN="gcc"
-            HOSTCC_BIN="gcc"
-          fi
+          # GCC 15 (C23) uyumu: EFI stub ve compressed boot icin gnu17 zorla
+          python3 - <<'PY'
+          from pathlib import Path
 
-          make CC="${CC_BIN}" HOSTCC="${HOSTCC_BIN}" x86_64_defconfig
+          targets = [
+              Path("drivers/firmware/efi/libstub/Makefile"),
+              Path("arch/x86/boot/compressed/Makefile"),
+          ]
+          for mk in targets:
+              text = mk.read_text(encoding="utf-8")
+              if "-std=gnu17" not in text:
+                  text += "\nKBUILD_CFLAGS += -std=gnu17\n"
+                  mk.write_text(text, encoding="utf-8")
+          PY
+
+          make x86_64_defconfig
           ./scripts/config --disable CONFIG_WERROR
           ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
           ./scripts/config --enable CONFIG_SQUASHFS
@@ -76,24 +71,20 @@ jobs:
           ./scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
           ./scripts/config --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
           ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
-          make CC="${CC_BIN}" HOSTCC="${HOSTCC_BIN}" olddefconfig
+          make olddefconfig
 
           KCFLAGS_FIX="-std=gnu17 -Wno-error=unterminated-string-initialization"
           HOSTCFLAGS_FIX="-std=gnu17"
 
           set +e
-          make -j"${CORES}" CC="${CC_BIN}" HOSTCC="${HOSTCC_BIN}" \
-            KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" \
-            bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" bzImage 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-bzimage.log"
           BZ_RC=${PIPESTATUS[0]}
           if [ "${BZ_RC}" -ne 0 ]; then
             grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-bzimage.log" | head -n 30 || true
             exit "${BZ_RC}"
           fi
 
-          make -j"${CORES}" CC="${CC_BIN}" HOSTCC="${HOSTCC_BIN}" \
-            KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" \
-            modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
+          make -j"$(nproc)" KCFLAGS="${KCFLAGS_FIX}" HOSTCFLAGS="${HOSTCFLAGS_FIX}" modules 2>&1 | tee "${GITHUB_WORKSPACE}/kernel-modules.log"
           MOD_RC=${PIPESTATUS[0]}
           if [ "${MOD_RC}" -ne 0 ]; then
             grep -n -E "error:|undefined reference|No rule to make target|ld:|Killed" "${GITHUB_WORKSPACE}/kernel-modules.log" | head -n 30 || true
@@ -116,16 +107,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Arch Linux RootFS, LightLinux temalari + Plymouth + AUR + lpm kur
+      - name: Arch Linux RootFS olustur, mikrokod + Plymouth + Ozel Tema + AUR + lpm kur
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
           set -euo pipefail
           ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
-          PLY_DIR="${ROOTFS}/usr/share/plymouth/themes/lightlinux-spark"
-          mkdir -p "${ROOTFS}/usr/local/bin" "${PLY_DIR}" \
-            "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml" \
-            "${ROOTFS}/usr/share/plasma/look-and-feel/org.lightlinux.isik"
+          THEME_DIR="${ROOTFS}/usr/share/plymouth/themes/lightlinux-spark"
+          WALL_DIR="${ROOTFS}/usr/share/backgrounds/lightlinux"
+          mkdir -p "${ROOTFS}/usr/local/bin" "${THEME_DIR}" "${WALL_DIR}"
 
           curl -fsSL https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst"
           sudo tar --zstd -xf "${GITHUB_WORKSPACE}/arch-bootstrap.tar.zst" -C "${GITHUB_WORKSPACE}/build/"
@@ -135,16 +125,138 @@ jobs:
           sudo cp /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
           sudo sed -i 's/^#Server/Server/' "${ROOTFS}/etc/pacman.d/mirrorlist"
 
-          printf '#!/usr/bin/env bash\nset -euo pipefail\ncmd="${1:-}"\ncase "${cmd}" in\n  install) shift; [ "$#" -gt 0 ] || { echo "Kullanim: lpm install <paket>"; exit 1; }; if [ "$(id -u)" -eq 0 ]; then su - light -c "yay -S --noconfirm $*"; else yay -S --noconfirm "$@"; fi ;;\n  update) if [ "$(id -u)" -eq 0 ]; then su - light -c "yay -Syu --noconfirm"; else yay -Syu --noconfirm; fi ;;\n  remove) shift; [ "$#" -gt 0 ] || { echo "Kullanim: lpm remove <paket>"; exit 1; }; sudo pacman -Rns --noconfirm "$@" ;;\n  *) echo "LightLinux lpm: install | update | remove" ;;\nesac\n' | sudo tee "${ROOTFS}/usr/local/bin/lpm" >/dev/null
+          # lpm (Light Package Manager)
+          cat <<'LPM_EOF' | sudo tee "${ROOTFS}/usr/local/bin/lpm" >/dev/null
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cmd="${1:-}"
+          case "${cmd}" in
+            install)
+              shift
+              [ "$#" -gt 0 ] || { echo "Kullanim: lpm install <paket>"; exit 1; }
+              if [ "$(id -u)" -eq 0 ]; then
+                su - light -c "yay -S --noconfirm $*"
+              else
+                yay -S --noconfirm "$@"
+              fi
+              ;;
+            update)
+              if [ "$(id -u)" -eq 0 ]; then
+                su - light -c "yay -Syu --noconfirm"
+              else
+                yay -Syu --noconfirm
+              fi
+              ;;
+            remove)
+              shift
+              [ "$#" -gt 0 ] || { echo "Kullanim: lpm remove <paket>"; exit 1; }
+              sudo pacman -Rns --noconfirm "$@"
+              ;;
+            *)
+              echo "LightLinux lpm: install | update | remove"
+              ;;
+          esac
+          LPM_EOF
           sudo chmod 755 "${ROOTFS}/usr/local/bin/lpm"
 
-          printf '[Plymouth Theme]\nName=LightLinux Spark\nDescription=Parilti alttan donerek ortaya gelir\nModuleName=script\n\n[script]\nImageDir=/usr/share/plymouth/themes/lightlinux-spark\nScriptFile=/usr/share/plymouth/themes/lightlinux-spark/lightlinux-spark.script\n' | sudo tee "${PLY_DIR}/lightlinux-spark.plymouth" >/dev/null
+          # Plymouth LightLinux Spark temasi
+          cat <<'PLY_THEME' | sudo tee "${THEME_DIR}/lightlinux-spark.plymouth" >/dev/null
+          [Plymouth Theme]
+          Name=LightLinux Spark
+          Description=Parilti alttan donerek ortaya gelir, LightLinux ve by Struct_Tech7 belirir
+          ModuleName=script
 
-          printf 'Window.SetBackgroundTopColor(0.05, 0.06, 0.12);\nWindow.SetBackgroundBottomColor(0.11, 0.09, 0.22);\nscreen_w = Window.GetWidth();\nscreen_h = Window.GetHeight();\ncenter_x = screen_w / 2;\ncenter_y = screen_h / 2;\nspark_base = Image("spark.png");\ntitle_img = Image.Text("LightLinux", 1.0, 0.96, 0.72, 1, "Sans Bold 44");\ncredit_img = Image.Text("by Struct_Tech7", 0.78, 0.86, 1.0, 1, "Sans 20");\nspark_sprite = Sprite();\ntitle_sprite = Sprite(title_img);\ncredit_sprite = Sprite(credit_img);\ntitle_sprite.SetPosition(center_x - title_img.GetWidth() / 2, center_y - title_img.GetHeight() / 2 - 10, 15);\ntitle_sprite.SetOpacity(0);\ncredit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 42, 15);\ncredit_sprite.SetOpacity(0);\nprogress = 0; snap_done = 0; angle = 0;\nfun refresh_callback() {\n  if (progress < 1.0) {\n    progress += 0.014;\n    if (progress > 1.0) progress = 1.0;\n    ease = 1.0 - (1.0 - progress) * (1.0 - progress) * (1.0 - progress);\n    cur_y = (screen_h + 60) + (center_y - (screen_h + 60)) * ease;\n    angle += 0.22;\n    scale = 0.75 + 0.45 * Math.Sin(progress * 3.14159);\n    rotated = spark_base.Rotate(angle);\n    scaled = rotated.Scale(rotated.GetWidth() * scale, rotated.GetHeight() * scale);\n    spark_sprite.SetImage(scaled);\n    spark_sprite.SetPosition(center_x - scaled.GetWidth() / 2, cur_y - scaled.GetHeight() / 2, 20);\n    spark_sprite.SetOpacity(1.0);\n  } else {\n    if (!snap_done) { snap_done = 1; spark_sprite.SetOpacity(0); title_sprite.SetOpacity(1.0); }\n    angle += 0.08;\n    title_sprite.SetOpacity(0.82 + 0.18 * Math.Sin(angle * 0.45));\n    credit_alpha = Math.Min(1.0, (angle - 10.0) / 18.0);\n    if (credit_alpha > 0) {\n      credit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 44 + Math.Sin(angle * 0.35) * 4.0, 15);\n      credit_sprite.SetOpacity(credit_alpha);\n    }\n  }\n}\nPlymouth.SetRefreshFunction(refresh_callback);\n' | sudo tee "${PLY_DIR}/lightlinux-spark.script" >/dev/null
+          [script]
+          ImageDir=/usr/share/plymouth/themes/lightlinux-spark
+          ScriptFile=/usr/share/plymouth/themes/lightlinux-spark/lightlinux-spark.script
+          PLY_THEME
 
-          PLY_OUT="${PLY_DIR}/spark.png" python3 - <<'PY'
+          cat <<'PLY_SCRIPT' | sudo tee "${THEME_DIR}/lightlinux-spark.script" >/dev/null
+          Window.SetBackgroundTopColor(0.05, 0.06, 0.12);
+          Window.SetBackgroundBottomColor(0.11, 0.09, 0.22);
+
+          screen_w = Window.GetWidth();
+          screen_h = Window.GetHeight();
+          center_x = screen_w / 2;
+          center_y = screen_h / 2;
+
+          spark_base = Image("spark.png");
+          title_img = Image.Text("LightLinux", 1.0, 0.96, 0.72, 1, "Sans Bold 44");
+          credit_img = Image.Text("by Struct_Tech7", 0.78, 0.86, 1.0, 1, "Sans 20");
+
+          spark_sprite = Sprite();
+          title_sprite = Sprite(title_img);
+          credit_sprite = Sprite(credit_img);
+
+          title_sprite.SetPosition(center_x - title_img.GetWidth() / 2, center_y - title_img.GetHeight() / 2 - 10, 15);
+          title_sprite.SetOpacity(0);
+
+          credit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 42, 15);
+          credit_sprite.SetOpacity(0);
+
+          progress = 0;
+          snap_done = 0;
+          angle = 0;
+
+          fun refresh_callback() {
+            if (progress < 1.0) {
+              progress += 0.014;
+              if (progress > 1.0) progress = 1.0;
+
+              ease = 1.0 - (1.0 - progress) * (1.0 - progress) * (1.0 - progress);
+              start_y = screen_h + 60;
+              cur_y = start_y + (center_y - start_y) * ease;
+              angle += 0.22;
+
+              scale = 0.75 + 0.45 * Math.Sin(progress * 3.14159);
+              rotated = spark_base.Rotate(angle);
+              scaled = rotated.Scale(rotated.GetWidth() * scale, rotated.GetHeight() * scale);
+
+              spark_sprite.SetImage(scaled);
+              spark_sprite.SetPosition(center_x - scaled.GetWidth() / 2, cur_y - scaled.GetHeight() / 2, 20);
+              spark_sprite.SetOpacity(1.0);
+            } else {
+              if (!snap_done) {
+                snap_done = 1;
+                spark_sprite.SetOpacity(0);
+                title_sprite.SetOpacity(1.0);
+              }
+
+              pulse = 0.82 + 0.18 * Math.Sin(angle * 0.45);
+              angle += 0.08;
+              title_sprite.SetOpacity(pulse);
+
+              credit_alpha = Math.Min(1.0, (angle - 10.0) / 18.0);
+              if (credit_alpha > 0) {
+                credit_bob = Math.Sin(angle * 0.35) * 4.0;
+                credit_sprite.SetPosition(center_x - credit_img.GetWidth() / 2, center_y + 44 + credit_bob, 15);
+                credit_sprite.SetOpacity(credit_alpha);
+              }
+            }
+          }
+
+          Plymouth.SetRefreshFunction(refresh_callback);
+          PLY_SCRIPT
+
+          # spark.png + lightlinux-wallpaper.png uretimi
+          THEME_DIR="${THEME_DIR}" WALL_DIR="${WALL_DIR}" python3 - <<'PY'
           import math, os, struct, zlib
-          out_path = os.environ["PLY_OUT"]
+
+          def write_png(path, w, h, rgba):
+              def chunk(tag, data):
+                  crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  raw.extend(rgba[y * w * 4 : (y + 1) * w * 4])
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+              idat = zlib.compress(bytes(raw), level=6)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          # 1) Parilti ikonu (128x128)
           size = 128
           cx = cy = (size - 1) / 2.0
           buf = bytearray(size * size * 4)
@@ -158,32 +270,121 @@ jobs:
                   ray = math.exp(-((r / (0.22 + 0.72 * star)) ** 2.4))
                   core = math.exp(-((r / 0.18) ** 2))
                   glow = math.exp(-((r / 0.55) ** 2)) * 0.35
-                  a = int(max(0.0, min(1.0, min(1.0, ray * 0.9 + core + glow))) * 255)
-                  i = (y * size + x) * 4
-                  buf[i:i+4] = bytes([255, min(255, int(232 + 23 * core)), min(255, int(150 + 105 * core)), a])
-          def chunk(t, d): return struct.pack("!I", len(d)) + t + d + struct.pack("!I", zlib.crc32(t + d) & 0xFFFFFFFF)
-          raw = b"".join(b"\x00" + buf[y*size*4:(y+1)*size*4] for y in range(size))
-          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-          with open(out_path, "wb") as f:
-              f.write(png)
+                  intensity = min(1.0, ray * 0.9 + core + glow)
+                  idx = (y * size + x) * 4
+                  buf[idx] = 255
+                  buf[idx + 1] = int(232 + 23 * core)
+                  buf[idx + 2] = int(150 + 105 * core)
+                  buf[idx + 3] = int(max(0.0, min(1.0, intensity)) * 255)
+          write_png(os.environ["THEME_DIR"] + "/spark.png", size, size, buf)
+
+          # 2) Hafif Isik Duvar Kagidi (1280x720 - hizli uretim, tum ekranlara olceklenir)
+          w, h = 1280, 720
+          wbuf = bytearray(w * h * 4)
+          for y in range(h):
+              ny = y / (h - 1.0)
+              for x in range(w):
+                  nx = x / (w - 1.0)
+                  dist = math.hypot((nx - 0.5) * 1.4, ny - 0.42)
+                  halo = math.exp(-((dist / 0.38) ** 2))
+                  beam = math.exp(-(((nx - 0.5) / 0.22) ** 2)) * math.exp(-(((ny - 0.35) / 0.45) ** 2)) * 0.25
+                  glow = min(1.0, halo * 0.55 + beam)
+                  idx = (y * w + x) * 4
+                  wbuf[idx] = int(14 + 210 * glow)
+                  wbuf[idx + 1] = int(18 + 185 * glow)
+                  wbuf[idx + 2] = int(34 + 95 * glow)
+                  wbuf[idx + 3] = 255
+          write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
           PY
 
-          printf '[General]\nColorScheme=BreezeLight\nName=LightLinux Isik\n\n[Icons]\nTheme=Papirus-Light\n\n[KDE]\nLookAndFeelPackage=org.lightlinux.isik\nwidgetStyle=Breeze\n' | sudo tee "${ROOTFS}/etc/skel/.config/kdeglobals" >/dev/null
-          printf '[Desktop Entry]\nName=LightLinux Isik\nComment=Sade ve acik tonlu LightLinux Plasma temasi\nType=Service\nX-KDE-PluginInfo-Name=org.lightlinux.isik\n' | sudo tee "${ROOTFS}/usr/share/plasma/look-and-feel/org.lightlinux.isik/metadata.desktop" >/dev/null
-          printf '<?xml version="1.0" encoding="UTF-8"?>\n<channel name="xsettings" version="1.0"><property name="Net" type="empty"><property name="ThemeName" type="string" value="Adwaita"/><property name="IconThemeName" type="string" value="Papirus-Light"/></property></channel>\n' | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" >/dev/null
+          # Masaustu paketleri ve ozel tema ayarlari
+          if [ "${DESKTOP}" = "kde" ]; then
+            DE_PKGS="plasma-meta konsole dolphin sddm xorg-server breeze breeze-icons"
+            DM_SERVICE="sddm"
+
+            sudo mkdir -p "${ROOTFS}/usr/share/color-schemes" "${ROOTFS}/etc/skel/.config"
+            cat <<'KDE_COLOR' | sudo tee "${ROOTFS}/usr/share/color-schemes/LightLinuxGlow.colors" >/dev/null
+          [General]
+          ColorScheme=LightLinuxGlow
+          Name=LightLinux Glow
+
+          [Colors:View]
+          BackgroundNormal=20,23,36
+          ForegroundNormal=240,242,248
+          DecorationFocus=255,212,110
+          DecorationHover=255,228,155
+
+          [Colors:Window]
+          BackgroundNormal=26,30,46
+          ForegroundNormal=238,240,246
+
+          [Colors:Selection]
+          BackgroundNormal=255,204,85
+          ForegroundNormal=18,20,28
+
+          [WM]
+          activeBackground=26,30,46
+          activeForeground=255,244,204
+          inactiveBackground=18,21,32
+          inactiveForeground=150,158,180
+          KDE_COLOR
+
+            cat <<'KDE_GLOBALS' | sudo tee "${ROOTFS}/etc/skel/.config/kdeglobals" >/dev/null
+          [General]
+          ColorScheme=LightLinuxGlow
+          Name=LightLinux Glow
+
+          [Icons]
+          Theme=breeze-dark
+
+          [KDE]
+          LookAndFeelPackage=org.kde.breezedark.desktop
+          KDE_GLOBALS
+
+            cat <<'KDE_WALL' | sudo tee "${ROOTFS}/etc/skel/.config/plasma-org.kde.plasma.desktop-appletsrc" >/dev/null
+          [Containments][1][Wallpaper][org.kde.image][General]
+          Image=file:///usr/share/backgrounds/lightlinux/lightlinux-wallpaper.png
+          FillMode=2
+          KDE_WALL
+          else
+            DE_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter xorg-server papirus-icon-theme arc-gtk-theme"
+            DM_SERVICE="lightdm"
+
+            sudo mkdir -p "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml"
+            cat <<'XFCE_SETTINGS' | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" >/dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xsettings" version="1.0">
+            <property name="Net" type="empty">
+              <property name="ThemeName" type="string" value="Arc-Dark"/>
+              <property name="IconThemeName" type="string" value="Papirus-Dark"/>
+            </property>
+          </channel>
+          XFCE_SETTINGS
+
+            cat <<'XFCE_WALL' | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" >/dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-desktop" version="1.0">
+            <property name="backdrop" type="empty">
+              <property name="screen0" type="empty">
+                <property name="monitor0" type="empty">
+                  <property name="workspace0" type="empty">
+                    <property name="last-image" type="string" value="/usr/share/backgrounds/lightlinux/lightlinux-wallpaper.png"/>
+                  </property>
+                </property>
+              </property>
+            </property>
+          </channel>
+          XFCE_WALL
+          fi
 
           sudo mount --bind /proc "${ROOTFS}/proc"
           sudo mount --bind /sys "${ROOTFS}/sys"
           sudo mount --bind /dev "${ROOTFS}/dev"
-          trap 'sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true' EXIT
 
-          if [ "${DESKTOP}" = "kde" ]; then
-            DE_PKGS="plasma-meta konsole dolphin sddm xorg-server breeze-gtk papirus-icon-theme"
-            DM_SERVICE="sddm"
-          else
-            DE_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter xorg-server papirus-icon-theme"
-            DM_SERVICE="lightdm"
-          fi
+          cleanup_mounts() {
+            sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true
+          }
+          trap cleanup_mounts EXIT
 
           sudo chroot "${ROOTFS}" /usr/bin/env DESKTOP_PKGS="${DE_PKGS}" DM_SVC="${DM_SERVICE}" /bin/bash -euo pipefail <<'CHROOT_EOF'
           pacman-key --init
@@ -191,24 +392,28 @@ jobs:
           pacman -Syu --noconfirm
           pacman -S --noconfirm --needed base linux-firmware intel-ucode amd-ucode \
             plymouth networkmanager sudo git base-devel nano vim bash-completion mesa ${DESKTOP_PKGS}
+
           plymouth-set-default-theme -R lightlinux-spark || true
           systemctl enable NetworkManager || true
           systemctl enable "${DM_SVC}" || true
+
           echo "LightLinux" > /etc/hostname
           printf 'NAME="LightLinux"\nPRETTY_NAME="LightLinux (Isik)"\nID=lightlinux\nID_LIKE=arch\nANSI_COLOR="1;33"\n' > /etc/os-release
+
           id -u light >/dev/null 2>&1 || useradd -m -G wheel -s /bin/bash light
-          cp -rn /etc/skel/. /home/light/ 2>/dev/null || true
+          cp -r /etc/skel/. /home/light/
           chown -R light:light /home/light
           echo "light:light" | chpasswd
           echo "root:light" | chpasswd
           echo "%wheel ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/wheel
           chmod 440 /etc/sudoers.d/wheel
+
           su - light -c 'rm -rf /tmp/yay-bin && git clone --depth=1 https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
           rm -rf /tmp/yay-bin
           pacman -Scc --noconfirm
           CHROOT_EOF
 
-          sudo umount -lf "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/proc" 2>/dev/null || true
+          cleanup_mounts
           trap - EXIT
 
       - name: SquashFS olustur ve Xorriso ile LightLinux ISO uret
@@ -219,6 +424,7 @@ jobs:
           ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
           ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
           mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
+
           cp "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux" "${ISO_DIR}/boot/vmlinuz"
 
           UCODE_ARGS=""
@@ -233,10 +439,21 @@ jobs:
             -comp zstd -Xcompression-level 6 \
             -e proc sys dev run tmp var/cache/pacman/pkg
 
-          INITRD_LINE="# mikrokod bulunamadi"
-          [ -n "${UCODE_ARGS}" ] && INITRD_LINE="initrd${UCODE_ARGS}"
+          if [ -n "${UCODE_ARGS}" ]; then
+            INITRD_LINE="initrd${UCODE_ARGS}"
+          else
+            INITRD_LINE="# mikrokod bulunamadi"
+          fi
 
-          printf 'set timeout=5\nset default=0\n\nmenuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {\n    linux /boot/vmlinuz boot=live quiet splash plymouth.enable=1\n    %s\n}\n' "${INITRD_LINE}" > "${ISO_DIR}/boot/grub/grub.cfg"
+          cat <<EOF > "${ISO_DIR}/boot/grub/grub.cfg"
+          set timeout=5
+          set default=0
+
+          menuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {
+              linux /boot/vmlinuz boot=live quiet splash plymouth.enable=1
+              ${INITRD_LINE}
+          }
+          EOF
 
           grub-mkrescue -o "${GITHUB_WORKSPACE}/LightLinux-6.12-${DESKTOP}-x86_64.iso" \
             "${ISO_DIR}" \
