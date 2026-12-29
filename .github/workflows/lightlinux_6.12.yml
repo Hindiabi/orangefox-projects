@@ -1,0 +1,160 @@
+name: Build LightLinux ISO (Kernel 6.12 x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop:
+        description: "Masaustu Ortami (light = isik temali)"
+        required: true
+        default: "xfce"
+        type: choice
+        options:
+          - xfce
+          - kde
+
+jobs:
+  build-lightlinux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Repo dosyalarini cek
+        uses: actions/checkout@v4
+
+      - name: Gerekli host araclarini kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl zstd tar xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin \
+            mtools dosfstools build-essential bc bison flex libssl-dev libelf-dev \
+            ncurses-dev dwarves cpio rsync git
+
+      - name: Linux Kernel 6.12 (x86_64) indir ve derle
+        run: |
+          mkdir -p build/kernel build/rootfs
+          curl -L https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz -o linux-6.12.tar.xz
+          tar -xf linux-6.12.tar.xz
+          cd linux-6.12
+
+          make x86_64_defconfig
+          ./scripts/config --enable CONFIG_SQUASHFS
+          ./scripts/config --enable CONFIG_SQUASHFS_XZ
+          ./scripts/config --enable CONFIG_SQUASHFS_ZSTD
+          ./scripts/config --enable CONFIG_OVERLAY_FS
+          ./scripts/config --enable CONFIG_DEVTMPFS
+          ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT
+          ./scripts/config --enable CONFIG_DRM
+          ./scripts/config --enable CONFIG_DRM_FBDEV_EMULATION
+          ./scripts/config --enable CONFIG_EXT4_FS
+          ./scripts/config --enable CONFIG_VFAT_FS
+          ./scripts/config --enable CONFIG_BLK_DEV_LOOP
+          ./scripts/config --enable CONFIG_ISO9660_FS
+          ./scripts/config --set-str CONFIG_LOCALVERSION "-lightlinux"
+          make olddefconfig
+
+          make -j$(nproc) bzImage modules
+          sudo make INSTALL_MOD_PATH="${GITHUB_WORKSPACE}/build/rootfs" modules_install
+          cp arch/x86/boot/bzImage "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux"
+
+      - name: Arch Linux RootFS olustur ve AUR + lpm kur
+        env:
+          DESKTOP: ${{ github.event.inputs.desktop }}
+        run: |
+          ROOTFS="${GITHUB_WORKSPACE}/build/rootfs"
+          mkdir -p "${ROOTFS}"
+
+          curl -L https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst -o arch-bootstrap.tar.zst
+          sudo tar --zstd -xf arch-bootstrap.tar.zst -C "${GITHUB_WORKSPACE}/build/"
+          sudo rsync -a "${GITHUB_WORKSPACE}/build/root.x86_64/" "${ROOTFS}/"
+          sudo rm -rf "${GITHUB_WORKSPACE}/build/root.x86_64"
+
+          sudo cp /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
+          sudo sed -i 's/^#Server/Server/' "${ROOTFS}/etc/pacman.d/mirrorlist"
+
+          if [ "${DESKTOP}" = "kde" ]; then
+            DE_PKGS="plasma-meta konsole dolphin sddm xorg-server"
+            DM_SERVICE="sddm"
+          else
+            DE_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter xorg-server"
+            DM_SERVICE="lightdm"
+          fi
+
+          # lpm scriptini once hostta olustur, sonra rootfs'e kopyala (heredoc girinti derdi yok)
+          cat <<'EOF' | sudo tee "${ROOTFS}/usr/local/bin/lpm" > /dev/null
+          #!/bin/bash
+          if [ "$1" = "install" ]; then
+            shift
+            if [ -z "$1" ]; then
+              echo "Kullanim: lpm install <paket-adi>"
+              exit 1
+            fi
+            if [ "$(id -u)" -eq 0 ]; then
+              su - light -c "yay -S --noconfirm $*"
+            else
+              yay -S --noconfirm "$@"
+            fi
+          elif [ "$1" = "update" ]; then
+            if [ "$(id -u)" -eq 0 ]; then
+              su - light -c "yay -Syu --noconfirm"
+            else
+              yay -Syu --noconfirm
+            fi
+          elif [ "$1" = "remove" ]; then
+            shift
+            sudo pacman -Rns --noconfirm "$@"
+          else
+            echo "LightLinux lpm kullanimi:"
+            echo "  lpm install <paket>   (Arch + AUR)"
+            echo "  lpm update            (Sistem + AUR guncelleme)"
+            echo "  lpm remove <paket>    (Paket kaldirma)"
+          fi
+          EOF
+          sudo chmod +x "${ROOTFS}/usr/local/bin/lpm"
+
+          sudo mount --bind /proc "${ROOTFS}/proc"
+          sudo mount --bind /sys "${ROOTFS}/sys"
+          sudo mount --bind /dev "${ROOTFS}/dev"
+
+          sudo chroot "${ROOTFS}" /bin/bash -e -c "
+            pacman-key --init
+            pacman-key --populate archlinux
+            pacman -Syu --noconfirm
+            pacman -S --noconfirm base linux-firmware networkmanager sudo git base-devel nano vim bash-completion mesa ${DE_PKGS}
+            systemctl enable NetworkManager
+            systemctl enable ${DM_SERVICE}
+            echo 'LightLinux' > /etc/hostname
+            printf 'NAME=\"LightLinux\"\nPRETTY_NAME=\"LightLinux (Isik)\"\nID=lightlinux\nID_LIKE=arch\nANSI_COLOR=\"1;33\"\n' > /etc/os-release
+            useradd -m -G wheel -s /bin/bash light
+            echo 'light:light' | chpasswd
+            echo 'root:light' | chpasswd
+            echo '%wheel ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/wheel
+            su - light -c 'git clone https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
+            rm -rf /tmp/yay-bin
+          "
+
+          sudo umount -lf "${ROOTFS}/dev" || true
+          sudo umount -lf "${ROOTFS}/sys" || true
+          sudo umount -lf "${ROOTFS}/proc" || true
+
+      - name: SquashFS olustur ve Xorriso ile LightLinux ISO uret
+        env:
+          DESKTOP: ${{ github.event.inputs.desktop }}
+        run: |
+          ISO_DIR="${GITHUB_WORKSPACE}/build/iso"
+          mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
+
+          cp "${GITHUB_WORKSPACE}/build/kernel/vmlinuz-lightlinux" "${ISO_DIR}/boot/vmlinuz"
+          sudo mksquashfs "${GITHUB_WORKSPACE}/build/rootfs" "${ISO_DIR}/live/filesystem.squashfs" -comp zstd -Xcompression-level 6
+
+          printf 'set timeout=5\nset default=0\n\nmenuentry "LightLinux (Kernel 6.12 x86_64) - Isik" {\n    linux /boot/vmlinuz boot=live quiet splash\n}\n' > "${ISO_DIR}/boot/grub/grub.cfg"
+
+          grub-mkrescue -o "${GITHUB_WORKSPACE}/LightLinux-6.12-${DESKTOP}-x86_64.iso" \
+            "${ISO_DIR}" \
+            -- -volid "LIGHTLINUX"
+
+      - name: Uretilen LightLinux ISO dosyasini Artifact olarak yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightLinux-6.12-${{ github.event.inputs.desktop }}-x86_64
+          path: LightLinux-6.12-${{ github.event.inputs.desktop }}-x86_64.iso
+          retention-days: 7
