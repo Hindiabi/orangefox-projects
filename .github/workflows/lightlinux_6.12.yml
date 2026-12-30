@@ -75,9 +75,11 @@ jobs:
           ./scripts/config --enable CONFIG_NLS_ISO8859_1
           ./scripts/config --enable CONFIG_NLS_UTF8
 
-          # CD/ISO, SATA, USB ve VM (QEMU/KVM/VirtualBox) disk suruculeri
+          # CD/ISO, SATA, NVMe, USB ve VM (QEMU/KVM/VirtualBox) disk suruculeri
           ./scripts/config --enable CONFIG_BLK_DEV_SD
           ./scripts/config --enable CONFIG_BLK_DEV_SR
+          ./scripts/config --enable CONFIG_NVME_CORE
+          ./scripts/config --enable CONFIG_BLK_DEV_NVME
           ./scripts/config --enable CONFIG_ATA
           ./scripts/config --enable CONFIG_ATA_PIIX
           ./scripts/config --enable CONFIG_SATA_AHCI
@@ -169,7 +171,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Arch Linux RootFS olustur, mikrokod + Plymouth + Ozel Tema + AUR + lpm kur
+      - name: Arch Linux RootFS olustur, Plymouth + Neofetch/Fastfetch + SSD Kurulum + Duvar Kagitlari
         env:
           DESKTOP: ${{ github.event.inputs.desktop }}
         run: |
@@ -198,11 +200,9 @@ jobs:
 
           sudo cp /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
 
-          # Tek ve guvenilir HTTPS ayna kullan (bozuk mirrorlari atla)
           printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' | \
             sudo tee "${ROOTFS}/etc/pacman.d/mirrorlist" >/dev/null
 
-          # Chroot uyumu: CheckSpace ve sandbox hatalarini kapat
           sudo sed -i \
             -e 's/^CheckSpace/#CheckSpace/' \
             -e 's/^#DisableSandbox/DisableSandbox/' \
@@ -248,6 +248,200 @@ jobs:
           esac
           LPM_EOF
           sudo chmod 755 "${ROOTFS}/usr/local/bin/lpm"
+
+          # SSD'ye kalici kurulum betigi (lightlinux-install)
+          cat <<'INST_EOF' | sudo tee "${ROOTFS}/usr/local/bin/lightlinux-install" >/dev/null
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          if [ "$(id -u)" -ne 0 ]; then
+            exec sudo "$0" "$@"
+          fi
+
+          echo "========================================="
+          echo "   LightLinux Kalici SSD Kurulum Araci   "
+          echo "========================================="
+          echo
+          echo "Mevcut diskler:"
+          lsblk -d -p -o NAME,SIZE,MODEL
+          echo
+          read -rp "Kurulum yapilacak disk (ornek: /dev/sda veya /dev/nvme0n1): " DISK
+          [ -b "${DISK}" ] || { echo "HATA: ${DISK} bulunamadi!"; exit 1; }
+
+          echo
+          echo "DIKKAT: ${DISK} uzerindeki TUM VERILER SILINECEK!"
+          read -rp "Devam etmek icin buyuk harfle EVET yazin: " CONFIRM
+          [ "${CONFIRM}" = "EVET" ] || { echo "Iptal edildi."; exit 0; }
+
+          if [[ "${DISK}" == *nvme* || "${DISK}" == *mmcblk* ]]; then
+            P1="${DISK}p1"
+            P2="${DISK}p2"
+          else
+            P1="${DISK}1"
+            P2="${DISK}2"
+          fi
+
+          echo "[1/5] Disk bolumleniyor..."
+          parted -s "${DISK}" mklabel gpt
+          parted -s "${DISK}" mkpart ESP fat32 1MiB 513MiB
+          parted -s "${DISK}" set 1 esp on
+          parted -s "${DISK}" mkpart primary ext4 513MiB 100%
+          partprobe "${DISK}"
+          sleep 1
+
+          echo "[2/5] Dosya sistemleri olusturuluyor..."
+          mkfs.fat -F32 -n LIGHTEFI "${P1}"
+          mkfs.ext4 -F -L LIGHTLINUX "${P2}"
+
+          echo "[3/5] LightLinux dosyalari kopyalaniyor..."
+          mkdir -p /mnt/target /mnt/src
+          mount "${P2}" /mnt/target
+          mkdir -p /mnt/target/boot/efi
+          mount "${P1}" /mnt/target/boot/efi
+
+          if [ -f /mnt/live/live/filesystem.squashfs ]; then
+            mount -t squashfs -o ro,loop /mnt/live/live/filesystem.squashfs /mnt/src
+            rsync -aHAX --info=progress2 /mnt/src/ /mnt/target/
+            umount /mnt/src
+          else
+            rsync -aHAX --info=progress2 \
+              --exclude='/dev/*' --exclude='/proc/*' --exclude='/sys/*' \
+              --exclude='/tmp/*' --exclude='/run/*' --exclude='/mnt/*' \
+              / /mnt/target/
+          fi
+
+          cp -f /mnt/live/boot/vmlinuz /mnt/target/boot/vmlinuz-lightlinux 2>/dev/null || true
+          cp -f /mnt/live/boot/intel-ucode.img /mnt/target/boot/ 2>/dev/null || true
+          cp -f /mnt/live/boot/amd-ucode.img /mnt/target/boot/ 2>/dev/null || true
+
+          echo "[4/5] fstab ayarlaniyor..."
+          ROOT_UUID="$(blkid -s UUID -o value "${P2}")"
+          EFI_UUID="$(blkid -s UUID -o value "${P1}")"
+          cat > /mnt/target/etc/fstab <<FSTAB
+          UUID=${ROOT_UUID}  /          ext4  defaults,noatime  0 1
+          UUID=${EFI_UUID}   /boot/efi  vfat  umask=0077        0 2
+          FSTAB
+
+          # Kurulu sistemde masaustu kurulum kisayolunu kaldir
+          rm -f /mnt/target/etc/skel/Desktop/LightLinux-Kur.desktop \
+                /mnt/target/home/light/Desktop/LightLinux-Kur.desktop || true
+
+          echo "[5/5] GRUB bootloader kuruluyor..."
+          mount --bind /dev /mnt/target/dev
+          mount --bind /proc /mnt/target/proc
+          mount --bind /sys /mnt/target/sys
+
+          if [ -d /sys/firmware/efi/efivars ]; then
+            chroot /mnt/target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=LightLinux --removable
+          else
+            chroot /mnt/target grub-install --target=i386-pc "${DISK}"
+          fi
+
+          UCODE_LINE=""
+          [ -f /mnt/target/boot/intel-ucode.img ] && UCODE_LINE="${UCODE_LINE} /boot/intel-ucode.img"
+          [ -f /mnt/target/boot/amd-ucode.img ] && UCODE_LINE="${UCODE_LINE} /boot/amd-ucode.img"
+
+          cat > /mnt/target/boot/grub/grub.cfg <<GRUBCFG
+          set timeout=5
+          set default=0
+
+          menuentry "LightLinux (Kernel 6.12 x86_64)" {
+              linux /boot/vmlinuz-lightlinux root=UUID=${ROOT_UUID} rw quiet splash plymouth.enable=1
+              $( [ -n "${UCODE_LINE}" ] && echo "initrd${UCODE_LINE}" || echo "# mikrokod yok" )
+          }
+
+          menuentry "LightLinux (Guvenli / Metin Modu)" {
+              linux /boot/vmlinuz-lightlinux root=UUID=${ROOT_UUID} rw
+              $( [ -n "${UCODE_LINE}" ] && echo "initrd${UCODE_LINE}" || echo "# mikrokod yok" )
+          }
+          GRUBCFG
+
+          umount -lf /mnt/target/dev /mnt/target/proc /mnt/target/sys /mnt/target/boot/efi /mnt/target || true
+          echo
+          echo "TEBRIKLER! LightLinux ${DISK} diskine kalici olarak kuruldu."
+          echo "USB/ISO'yu cikarip bilgisayari yeniden baslatabilirsiniz."
+          INST_EOF
+          sudo chmod 755 "${ROOTFS}/usr/local/bin/lightlinux-install"
+
+          # Masaustu kurulum kisayolu
+          sudo mkdir -p "${ROOTFS}/etc/skel/Desktop"
+          cat <<'DESK_EOF' | sudo tee "${ROOTFS}/etc/skel/Desktop/LightLinux-Kur.desktop" >/dev/null
+          [Desktop Entry]
+          Type=Application
+          Name=LightLinux'u SSD'ye Kur
+          Comment=LightLinux'u diske kalici olarak kurar
+          Exec=sudo /usr/local/bin/lightlinux-install
+          Icon=drive-harddisk
+          Terminal=true
+          Categories=System;
+          DESK_EOF
+          sudo chmod 755 "${ROOTFS}/etc/skel/Desktop/LightLinux-Kur.desktop"
+
+          # Neofetch/Fastfetch isik parlamasi ASCII logosu ve profili
+          cat <<'ASCII_EOF' | sudo tee "${ROOTFS}/etc/lightlinux-ascii.txt" >/dev/null
+          $2                *
+          $2               /|\
+          $2              / | \
+          $2          .  /  |  \  .
+          $2           \/   |   \/
+          $2    .-------+===+===+-------.
+          $2           /\   |   /\
+          $2          '  \  |  /  '
+          $2              \ | /
+          $2               \|/
+          $2                *
+          $1        LightLinux (Isik)
+          ASCII_EOF
+
+          sudo mkdir -p "${ROOTFS}/etc/skel/.config/fastfetch"
+          cat <<'FF_EOF' | sudo tee "${ROOTFS}/etc/skel/.config/fastfetch/config.jsonc" >/dev/null
+          {
+            "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+            "logo": {
+              "type": "file",
+              "source": "/etc/lightlinux-ascii.txt",
+              "color": {
+                "1": "yellow",
+                "2": "light_yellow"
+              },
+              "padding": {
+                "top": 1,
+                "right": 3
+              }
+            },
+            "display": {
+              "separator": " -> ",
+              "color": {
+                "keys": "yellow",
+                "title": "light_yellow"
+              }
+            },
+            "modules": [
+              "title",
+              "separator",
+              { "type": "os", "key": "OS" },
+              { "type": "kernel", "key": "Kernel" },
+              { "type": "uptime", "key": "Uptime" },
+              { "type": "packages", "key": "Paketler" },
+              { "type": "shell", "key": "Shell" },
+              { "type": "de", "key": "Masaustu" },
+              { "type": "wm", "key": "Pencere Yon." },
+              { "type": "terminal", "key": "Terminal" },
+              { "type": "cpu", "key": "Islemci" },
+              { "type": "gpu", "key": "Ekran Karti" },
+              { "type": "memory", "key": "RAM" },
+              "break",
+              "colors"
+            ]
+          }
+          FF_EOF
+
+          # 'neofetch' komutu yazinca da pariltili LightLinux fastfetch acilsin
+          cat <<'NF_WRAP' | sudo tee "${ROOTFS}/usr/local/bin/neofetch" >/dev/null
+          #!/usr/bin/env bash
+          exec /usr/bin/fastfetch "$@"
+          NF_WRAP
+          sudo chmod 755 "${ROOTFS}/usr/local/bin/neofetch"
 
           # Plymouth LightLinux Spark temasi
           cat <<'PLY_THEME' | sudo tee "${THEME_DIR}/lightlinux-spark.plymouth" >/dev/null
@@ -328,7 +522,7 @@ jobs:
           Plymouth.SetRefreshFunction(refresh_callback);
           PLY_SCRIPT
 
-          # spark.png + lightlinux-wallpaper.png uretimi
+          # spark.png + repodaki wallpapers/* kopyalama (yoksa varsayilan uretim)
           THEME_DIR="${THEME_DIR}" WALL_DIR="${WALL_DIR}" python3 - <<'PY'
           import math, os, struct, zlib
 
@@ -366,24 +560,50 @@ jobs:
                   buf[idx + 2] = int(150 + 105 * core)
                   buf[idx + 3] = int(max(0.0, min(1.0, intensity)) * 255)
           write_png(os.environ["THEME_DIR"] + "/spark.png", size, size, buf)
-
-          w, h = 1280, 720
-          wbuf = bytearray(w * h * 4)
-          for y in range(h):
-              ny = y / (h - 1.0)
-              for x in range(w):
-                  nx = x / (w - 1.0)
-                  dist = math.hypot((nx - 0.5) * 1.4, ny - 0.42)
-                  halo = math.exp(-((dist / 0.38) ** 2))
-                  beam = math.exp(-(((nx - 0.5) / 0.22) ** 2)) * math.exp(-(((ny - 0.35) / 0.45) ** 2)) * 0.25
-                  glow = min(1.0, halo * 0.55 + beam)
-                  idx = (y * w + x) * 4
-                  wbuf[idx] = int(14 + 210 * glow)
-                  wbuf[idx + 1] = int(18 + 185 * glow)
-                  wbuf[idx + 2] = int(34 + 95 * glow)
-                  wbuf[idx + 3] = 255
-          write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
           PY
+
+          DEFAULT_WALL=""
+          if [ -d "${GITHUB_WORKSPACE}/wallpapers" ]; then
+            sudo cp -f "${GITHUB_WORKSPACE}/wallpapers/"*.{jpg,jpeg,png,webp} "${WALL_DIR}/" 2>/dev/null || true
+            DEFAULT_WALL="$(find "${WALL_DIR}" -maxdepth 1 -type f | sort | head -n 1 || true)"
+          fi
+
+          if [ -z "${DEFAULT_WALL}" ]; then
+            WALL_DIR="${WALL_DIR}" python3 - <<'PY'
+            import math, os, struct, zlib
+            def write_png(path, w, h, rgba):
+                def chunk(tag, data):
+                    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+                raw = bytearray()
+                for y in range(h):
+                    raw.append(0)
+                    raw.extend(rgba[y * w * 4 : (y + 1) * w * 4])
+                ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+                idat = zlib.compress(bytes(raw), level=6)
+                png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+                with open(path, "wb") as f:
+                    f.write(png)
+            w, h = 1280, 720
+            wbuf = bytearray(w * h * 4)
+            for y in range(h):
+                ny = y / (h - 1.0)
+                for x in range(w):
+                    nx = x / (w - 1.0)
+                    dist = math.hypot((nx - 0.5) * 1.4, ny - 0.42)
+                    halo = math.exp(-((dist / 0.38) ** 2))
+                    beam = math.exp(-(((nx - 0.5) / 0.22) ** 2)) * math.exp(-(((ny - 0.35) / 0.45) ** 2)) * 0.25
+                    glow = min(1.0, halo * 0.55 + beam)
+                    idx = (y * w + x) * 4
+                    wbuf[idx] = int(14 + 210 * glow)
+                    wbuf[idx + 1] = int(18 + 185 * glow)
+                    wbuf[idx + 2] = int(34 + 95 * glow)
+                    wbuf[idx + 3] = 255
+            write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
+            PY
+            DEFAULT_WALL="${WALL_DIR}/lightlinux-wallpaper.png"
+          fi
+          DEFAULT_WALL_REL="/usr/share/backgrounds/lightlinux/$(basename "${DEFAULT_WALL}")"
 
           # Masaustu paketleri, ozel tema ve live autologin ayarlari
           if [ "${DESKTOP}" = "kde" ]; then
@@ -435,9 +655,9 @@ jobs:
           LookAndFeelPackage=org.kde.breezedark.desktop
           KDE_GLOBALS
 
-            cat <<'KDE_WALL' | sudo tee "${ROOTFS}/etc/skel/.config/plasma-org.kde.plasma.desktop-appletsrc" >/dev/null
+            cat <<KDE_WALL | sudo tee "${ROOTFS}/etc/skel/.config/plasma-org.kde.plasma.desktop-appletsrc" >/dev/null
           [Containments][1][Wallpaper][org.kde.image][General]
-          Image=file:///usr/share/backgrounds/lightlinux/lightlinux-wallpaper.png
+          Image=file://${DEFAULT_WALL_REL}
           FillMode=2
           KDE_WALL
           else
@@ -462,14 +682,14 @@ jobs:
           </channel>
           XFCE_SETTINGS
 
-            cat <<'XFCE_WALL' | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" >/dev/null
+            cat <<XFCE_WALL | sudo tee "${ROOTFS}/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" >/dev/null
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfce4-desktop" version="1.0">
             <property name="backdrop" type="empty">
               <property name="screen0" type="empty">
                 <property name="monitor0" type="empty">
                   <property name="workspace0" type="empty">
-                    <property name="last-image" type="string" value="/usr/share/backgrounds/lightlinux/lightlinux-wallpaper.png"/>
+                    <property name="last-image" type="string" value="${DEFAULT_WALL_REL}"/>
                   </property>
                 </property>
               </property>
@@ -493,16 +713,14 @@ jobs:
           pacman-key --init
           pacman-key --populate archlinux
 
-          # Veritabani ve keyring tazele
           pacman -Sy --noconfirm --noprogressbar --disable-download-timeout archlinux-keyring
-
-          # Sistem guncellemesi (dosya cakismasinda takilmamasi icin --overwrite)
           pacman -Su --noconfirm --noprogressbar --disable-download-timeout --overwrite '*'
 
-          # Temel + Wi-Fi/BT + Ses (PipeWire/SOF) + GPU + Masaustu paketleri
+          # Temel + SSD Kurulum Araclari + Fastfetch + Wi-Fi/BT + Ses + GPU + Masaustu
           pacman -S --noconfirm --noprogressbar --disable-download-timeout --needed \
             base linux-firmware sof-firmware intel-ucode amd-ucode \
-            plymouth networkmanager wpa_supplicant iwd bluez bluez-utils \
+            plymouth fastfetch parted dosfstools e2fsprogs grub efibootmgr rsync squashfs-tools \
+            networkmanager wpa_supplicant iwd bluez bluez-utils \
             pipewire pipewire-alsa pipewire-pulse pipewire-jack wireplumber alsa-utils \
             mesa vulkan-intel vulkan-radeon vulkan-nouveau intel-media-driver \
             sudo git base-devel nano vim bash-completion \
