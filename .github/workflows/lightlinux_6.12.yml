@@ -570,37 +570,37 @@ jobs:
 
           if [ -z "${DEFAULT_WALL}" ]; then
             WALL_DIR="${WALL_DIR}" python3 - <<'PY'
-            import math, os, struct, zlib
-            def write_png(path, w, h, rgba):
-                def chunk(tag, data):
-                    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
-                raw = bytearray()
-                for y in range(h):
-                    raw.append(0)
-                    raw.extend(rgba[y * w * 4 : (y + 1) * w * 4])
-                ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
-                idat = zlib.compress(bytes(raw), level=6)
-                png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
-                with open(path, "wb") as f:
-                    f.write(png)
-            w, h = 1280, 720
-            wbuf = bytearray(w * h * 4)
-            for y in range(h):
-                ny = y / (h - 1.0)
-                for x in range(w):
-                    nx = x / (w - 1.0)
-                    dist = math.hypot((nx - 0.5) * 1.4, ny - 0.42)
-                    halo = math.exp(-((dist / 0.38) ** 2))
-                    beam = math.exp(-(((nx - 0.5) / 0.22) ** 2)) * math.exp(-(((ny - 0.35) / 0.45) ** 2)) * 0.25
-                    glow = min(1.0, halo * 0.55 + beam)
-                    idx = (y * w + x) * 4
-                    wbuf[idx] = int(14 + 210 * glow)
-                    wbuf[idx + 1] = int(18 + 185 * glow)
-                    wbuf[idx + 2] = int(34 + 95 * glow)
-                    wbuf[idx + 3] = 255
-            write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
-            PY
+          import math, os, struct, zlib
+          def write_png(path, w, h, rgba):
+              def chunk(tag, data):
+                  crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  raw.extend(rgba[y * w * 4 : (y + 1) * w * 4])
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+              idat = zlib.compress(bytes(raw), level=6)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+          w, h = 1280, 720
+          wbuf = bytearray(w * h * 4)
+          for y in range(h):
+              ny = y / (h - 1.0)
+              for x in range(w):
+                  nx = x / (w - 1.0)
+                  dist = math.hypot((nx - 0.5) * 1.4, ny - 0.42)
+                  halo = math.exp(-((dist / 0.38) ** 2))
+                  beam = math.exp(-(((nx - 0.5) / 0.22) ** 2)) * math.exp(-(((ny - 0.35) / 0.45) ** 2)) * 0.25
+                  glow = min(1.0, halo * 0.55 + beam)
+                  idx = (y * w + x) * 4
+                  wbuf[idx] = int(14 + 210 * glow)
+                  wbuf[idx + 1] = int(18 + 185 * glow)
+                  wbuf[idx + 2] = int(34 + 95 * glow)
+                  wbuf[idx + 3] = 255
+          write_png(os.environ["WALL_DIR"] + "/lightlinux-wallpaper.png", w, h, wbuf)
+          PY
             DEFAULT_WALL="${WALL_DIR}/lightlinux-wallpaper.png"
           fi
           DEFAULT_WALL_REL="/usr/share/backgrounds/lightlinux/$(basename "${DEFAULT_WALL}")"
