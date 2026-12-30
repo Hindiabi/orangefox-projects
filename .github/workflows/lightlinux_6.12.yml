@@ -11,6 +11,7 @@ on:
         options:
           - kde
           - xfce
+          - gnome
 
 jobs:
   build-lightlinux:
@@ -660,6 +661,37 @@ jobs:
           Image=file://${DEFAULT_WALL_REL}
           FillMode=2
           KDE_WALL
+          elif [ "${DESKTOP}" = "gnome" ]; then
+            DE_PKGS="gnome gnome-terminal nautilus gdm xorg-server gnome-shell-extension-dash-to-panel"
+            DM_SERVICE="gdm"
+
+            sudo mkdir -p "${ROOTFS}/etc/gdm" "${ROOTFS}/etc/dconf/profile" "${ROOTFS}/etc/dconf/db/local.d"
+            cat <<'GDM_AUTO' | sudo tee "${ROOTFS}/etc/gdm/custom.conf" >/dev/null
+          [daemon]
+          AutomaticLoginEnable=True
+          AutomaticLogin=light
+          GDM_AUTO
+
+            cat <<'DCONF_PROF' | sudo tee "${ROOTFS}/etc/dconf/profile/user" >/dev/null
+          user-db:user
+          system-db:local
+          DCONF_PROF
+
+            cat <<GNOME_DEFAULTS | sudo tee "${ROOTFS}/etc/dconf/db/local.d/00-lightlinux" >/dev/null
+          [org/gnome/desktop/interface]
+          color-scheme='prefer-dark'
+
+          [org/gnome/desktop/background]
+          picture-uri='file://${DEFAULT_WALL_REL}'
+          picture-uri-dark='file://${DEFAULT_WALL_REL}'
+          picture-options='zoom'
+
+          [org/gnome/desktop/screensaver]
+          picture-uri='file://${DEFAULT_WALL_REL}'
+
+          [org/gnome/shell]
+          enabled-extensions=['dash-to-panel@jderose9.github.com']
+          GNOME_DEFAULTS
           else
             DE_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter xorg-server papirus-icon-theme arc-gtk-theme"
             DM_SERVICE="lightdm"
@@ -726,6 +758,7 @@ jobs:
             sudo git base-devel nano vim bash-completion \
             ${DESKTOP_PKGS}
 
+          command -v dconf >/dev/null 2>&1 && dconf update || true
           plymouth-set-default-theme -R lightlinux-spark || true
           systemctl enable NetworkManager || true
           systemctl enable bluetooth || true
@@ -871,4 +904,86 @@ jobs:
         with:
           name: LightLinux-6.12-${{ github.event.inputs.desktop }}-x86_64
           path: LightLinux-6.12-${{ github.event.inputs.desktop }}-x86_64.iso
+          retention-days: 7
+
+      - name: QEMU ile otomatik boot testi yap (ekran goruntusu + log)
+        continue-on-error: true
+        env:
+          DESKTOP: ${{ github.event.inputs.desktop }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 socat
+
+          ISO_PATH="${GITHUB_WORKSPACE}/LightLinux-6.12-${DESKTOP}-x86_64.iso"
+          TEST_DIR="${GITHUB_WORKSPACE}/boot-test"
+          mkdir -p "${TEST_DIR}"
+
+          if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            ACCEL_ARGS="-enable-kvm -cpu host"
+          else
+            ACCEL_ARGS="-accel tcg"
+          fi
+
+          qemu-system-x86_64 \
+            ${ACCEL_ARGS} \
+            -m 2048 \
+            -smp 2 \
+            -cdrom "${ISO_PATH}" \
+            -boot d \
+            -display none \
+            -vga std \
+            -serial "file:${TEST_DIR}/boot-serial.log" \
+            -monitor "unix:${TEST_DIR}/qemu.sock,server,nowait" \
+            -pidfile "${TEST_DIR}/qemu.pid" \
+            -daemonize
+
+          sleep 8
+          echo "sendkey ret" | socat - "UNIX-CONNECT:${TEST_DIR}/qemu.sock" || true
+          sleep 20
+          echo "screendump ${TEST_DIR}/boot-early.ppm" | socat - "UNIX-CONNECT:${TEST_DIR}/qemu.sock" || true
+          sleep 25
+          echo "screendump ${TEST_DIR}/boot-final.ppm" | socat - "UNIX-CONNECT:${TEST_DIR}/qemu.sock" || true
+          echo "quit" | socat - "UNIX-CONNECT:${TEST_DIR}/qemu.sock" || true
+          sleep 2
+
+          TEST_DIR="${TEST_DIR}" python3 - <<'PY'
+          import os, struct, zlib, glob
+
+          def ppm_to_png(ppm_path, png_path):
+              with open(ppm_path, "rb") as f:
+                  magic = f.readline().strip()
+                  if magic != b"P6":
+                      return
+                  line = f.readline()
+                  while line.startswith(b"#"):
+                      line = f.readline()
+                  w, h = map(int, line.split())
+                  _maxval = int(f.readline().strip())
+                  rgb = f.read()
+              raw = bytearray()
+              stride = w * 3
+              for y in range(h):
+                  raw.append(0)
+                  raw.extend(rgb[y * stride : (y + 1) * stride])
+              def chunk(tag, data):
+                  crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              idat = zlib.compress(bytes(raw), level=6)
+              with open(png_path, "wb") as out:
+                  out.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+          for ppm in sorted(glob.glob(os.environ["TEST_DIR"] + "/*.ppm")):
+              ppm_to_png(ppm, ppm.replace(".ppm", ".png"))
+          PY
+          rm -f "${TEST_DIR}"/*.ppm "${TEST_DIR}/qemu.sock" "${TEST_DIR}/qemu.pid"
+
+      - name: QEMU boot testi ekran goruntusu ve logunu yukle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightLinux-6.12-${{ github.event.inputs.desktop }}-boot-test
+          path: boot-test/
+          if-no-files-found: ignore
           retention-days: 7
