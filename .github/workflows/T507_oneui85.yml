@@ -204,11 +204,12 @@ jobs:
             fi
           done
 
-           - name: Fix file permissions for artifact upload
-       run: |
+          ls -lh out/props/ | tee out/props_list.txt
+
+      - name: Fix file permissions for upload
+        run: |
           sudo chown -R "$USER:$USER" work/out
           sudo chmod -R a+rX work/out
-          ls -lh out/props/ | tee out/props_list.txt
 
       - name: Upload full report & build.props
         uses: actions/upload-artifact@v4
