@@ -1,4 +1,4 @@
-name: Inspect One UI 9 Beta 5 (SM-T500 -> SM-T507)
+name: Inspect Beta 5 Full (Scripts + super.img + build.prop)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
         type: string
 
 jobs:
-  inspect-beta5:
+  inspect-full:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -22,66 +22,193 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            curl wget unzip p7zip-full lz4 file \
+            curl wget unzip file lz4 \
             android-sdk-libsparse-utils \
-            erofs-utils e2fsprogs python3-pip
+            erofs-utils e2fsprogs \
+            python3-pip git make g++ zlib1g-dev
           python3 -m pip install --break-system-packages --quiet gdown
+
+      - name: Free extra runner disk space (keep work dir healthy)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Prepare lpunpack (via Python/AOSP fallback)
+        run: |
+          mkdir -p "$HOME/bin"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git clone --depth=1 https://github.com/unix3dgforce/lpunpack.git /tmp/lpunpack_src || true
+          if [ -d /tmp/lpunpack_src ]; then
+            cd /tmp/lpunpack_src
+            ls -la
+            if [ -f Makefile ]; then make -j$(nproc) || true; fi
+            find . -maxdepth 2 -type f -name "lpunpack*" -executable -exec cp {} "$HOME/bin/lpunpack" \; || true
+          fi
+          which lpunpack || echo "Will use built-in Python LP parser fallback"
 
       - name: Download Beta 5 from Google Drive
         env:
           FILE_ID: ${{ github.event.inputs.drive_file_id }}
         run: |
-          mkdir -p work/dl work/ext work/out
+          mkdir -p work/dl work/ext work/parts work/out/props
           cd work/dl
-          gdown "$FILE_ID" -O beta5_archive
-          ls -lh beta5_archive
-          file beta5_archive | tee ../out/archive_file_type.txt
+          gdown "$FILE_ID" -O beta5.zip
+          ls -lh beta5.zip
 
-      - name: List & inspect archive contents
+      - name: Extract update-binary, manifest.txt & updater-script
         run: |
           cd work
-          MIME=$(file -b --mime-type dl/beta5_archive)
-          echo "Detected MIME: $MIME" | tee out/archive_mime.txt
+          unzip -l dl/beta5.zip > out/zip_contents.txt
+          unzip -o dl/beta5.zip "META-INF/com/google/android/update-binary" "META-INF/com/google/android/updater-script" "manifest.txt" -d ext/
+          cp ext/META-INF/com/google/android/update-binary out/update-binary.txt || true
+          cp ext/META-INF/com/google/android/updater-script out/updater-script.txt || true
+          cp ext/manifest.txt out/manifest.txt || true
+          echo "=== Key locks in update-binary ===" | tee out/update_binary_locks.txt
+          grep -inE "gta4|t500|t505|t507|model|device|product|ro\.|abort|exit|dd |block|by-name" out/update-binary.txt >> out/update_binary_locks.txt || true
 
-          if [ "$MIME" = "application/zip" ]; then
-            unzip -l dl/beta5_archive | tee out/zip_contents.txt
-            unzip -o dl/beta5_archive "META-INF/*" -d ext/ || true
-            if [ -f ext/META-INF/com/google/android/updater-script ]; then
-              cp ext/META-INF/com/google/android/updater-script out/updater-script.txt
-              echo "=== updater-script found ==="
-            fi
-            if [ -f ext/META-INF/com/android/metadata ]; then
-              cp ext/META-INF/com/android/metadata out/android_metadata.txt
-            fi
-            if [ -f ext/META-INF/com/android/metadata.pb ]; then
-              echo "metadata.pb present" >> out/notes.txt
-            fi
+      - name: Reassemble super.img (free zip afterward to save disk)
+        run: |
+          cd work
+          unzip -o dl/beta5.zip "images/super.*" -d ext/
+          rm -f dl/beta5.zip
+          cat ext/images/super.[0-9][0-9][0-9] > super_combined.img
+          rm -rf ext/images
+          ls -lh super_combined.img
+          file super_combined.img | tee out/super_file_type.txt
 
-            # Extract top-level partition/image info if present
-            unzip -o dl/beta5_archive "*.img" "*.bin" "*.br" "*.list" "*.dat" "*.tar" "*.tar.md5" -d ext/ || true
-            find ext/ -maxdepth 3 -type f -exec sh -c 'echo "--- $1 ($(du -h "$1" | cut -f1)) ---"; file "$1"' _ {} \; | tee out/extracted_files.txt
-          elif [ "$MIME" = "application/x-tar" ]; then
-            tar -tf dl/beta5_archive | tee out/tar_contents.txt
+          TYPE=$(file -b super_combined.img)
+          if echo "$TYPE" | grep -qi "sparse"; then
+            echo "Converting sparse -> raw"
+            simg2img super_combined.img super_raw.img
+            rm -f super_combined.img
           else
-            echo "Unknown archive type: $MIME" | tee out/error.txt
-            head -c 500 dl/beta5_archive | tee out/file_head.txt
-            exit 1
+            mv super_combined.img super_raw.img
           fi
+          ls -lh super_raw.img
 
-      - name: Check T500 / gta4lwifi asserts & key props
+      - name: Extract build.prop files from super partitions
         run: |
           cd work
-          if [ -f out/updater-script.txt ]; then
-            echo "=== Model / Device checks in updater-script ===" | tee out/asserts.txt
-            grep -iE "assert|getprop|gta4|t500|t505|t507|device|product" out/updater-script.txt | tee -a out/asserts.txt || echo "No matching lines" >> out/asserts.txt
-          fi
-          if [ -f ext/dynamic_partitions_op_list ]; then
-            cp ext/dynamic_partitions_op_list out/dynamic_partitions_op_list.txt
+          mkdir -p parts out/props
+
+          # Try lpunpack first if available
+          if command -v lpunpack >/dev/null 2>&1; then
+            echo "Unpacking with lpunpack..."
+            lpunpack super_raw.img parts/ || true
           fi
 
-      - name: Upload inspection report
+          # If lpunpack didn't populate parts/, parse LP metadata directly in Python
+          if [ -z "$(ls -A parts/ 2>/dev/null)" ]; then
+            echo "Using Python LP metadata parser to carve partitions..."
+            python3 - << 'PY'
+          import struct, os
+
+          # Android LP metadata starts at offset 4096 (geometry) -> primary metadata
+          LP_SECTOR = 512
+          with open("super_raw.img", "rb") as f:
+              # Primary geometry is at 4096, backup at 8192
+              f.seek(4096)
+              geom = f.read(52)
+              magic, struct_size = struct.unpack_from("<II", geom, 0)
+              print(f"LP Geometry magic: 0x{magic:08x}, size: {struct_size}")
+              if magic != 0x616c4467:  # gDla
+                  raise SystemExit("Not a standard LP super.img geometry")
+              meta_max_size, meta_slot_count, lb_size = struct.unpack_from("<III", geom, 40)
+              print(f"meta_max_size={meta_max_size}, slots={meta_slot_count}, block={lb_size}")
+
+              # Primary metadata starts right after geometry (4096 + 4096 = 8192 -> +4096 backup = 12288)
+              f.seek(12288)
+              hdr = f.read(128)
+              hmagic = struct.unpack_from("<I", hdr, 0)[0]
+              print(f"LP Header magic: 0x{hmagic:08x}")
+              if hmagic != 0x414c5030:  # 0PLA
+                  f.seek(8192)
+                  hdr = f.read(128)
+                  hmagic = struct.unpack_from("<I", hdr, 0)[0]
+                  meta_base = 8192
+              else:
+                  meta_base = 12288
+              if hmagic != 0x414c5030:
+                  raise SystemExit(f"Unexpected LP header magic: 0x{hmagic:08x}")
+
+              major, minor, hdr_size = struct.unpack_from("<HHI", hdr, 4)
+              tables_size = struct.unpack_from("<I", hdr, 40)[0]
+              p_off, p_num, p_esz = struct.unpack_from("<III", hdr, 80)
+              e_off, e_num, e_esz = struct.unpack_from("<III", hdr, 92)
+              print(f"LP v{major}.{minor}, partitions={p_num}, extents={e_num}")
+
+              f.seek(meta_base + hdr_size)
+              tables = f.read(tables_size)
+
+              out_lines = []
+              os.makedirs("parts", exist_ok=True)
+              for i in range(p_num):
+                  base = p_off + i * p_esz
+                  name = tables[base:base+36].split(b"\x00", 1)[0].decode("utf-8", "replace")
+                  attrs, first_ext, num_ext, grp_idx = struct.unpack_from("<IIII", tables, base + 36)
+                  total_bytes = 0
+                  ext_list = []
+                  for j in range(num_ext):
+                      eb = e_off + (first_ext + j) * e_esz
+                      num_sectors, target_type, target_data, target_src = struct.unpack_from("<QIQI", tables, eb)
+                      total_bytes += num_sectors * LP_SECTOR
+                      ext_list.append((num_sectors, target_type, target_data))
+                  out_lines.append(f"{name}: {total_bytes / (1024*1024):.2f} MB ({num_ext} extents)")
+                  print(out_lines[-1])
+                  if num_ext > 0 and name in ("system", "product", "vendor", "system_ext", "odm", "vendor_dlkm", "system_dlkm"):
+                      out_path = os.path.join("parts", f"{name}.img")
+                      with open(out_path, "wb") as out_f:
+                          for num_sectors, target_type, target_data in ext_list:
+                              if target_type == 0:  # LINEAR
+                                  f.seek(target_data * LP_SECTOR)
+                                  rem = num_sectors * LP_SECTOR
+                                  while rem > 0:
+                                      chunk = f.read(min(rem, 8 * 1024 * 1024))
+                                      if not chunk:
+                                          break
+                                      out_f.write(chunk)
+                                      rem -= len(chunk)
+                              else:
+                                  out_f.write(b"\x00" * (num_sectors * LP_SECTOR))
+              with open("out/super_partitions.txt", "w", encoding="utf-8") as logf:
+                  logf.write("\n".join(out_lines) + "\n")
+          PY
+          fi
+
+          rm -f super_raw.img
+          echo "=== Extracted partition images ==="
+          ls -lh parts/ | tee out/parts_ls.txt
+
+          # Extract build.prop & key metadata from each partition (EROFS or EXT4)
+          for img in parts/*.img; do
+            [ -f "$img" ] || continue
+            pname=$(basename "$img" .img)
+            ptype=$(file -b "$img")
+            echo "--- $pname: $ptype ---" | tee -a out/part_types.txt
+
+            if echo "$ptype" | grep -qi "EROFS"; then
+              mkdir -p "mnt/$pname"
+              fsck.erofs --extract="mnt/$pname" "$img" --no-preserve 2>/dev/null || \
+                sudo mount -t erofs -o loop,ro "$img" "mnt/$pname" 2>/dev/null || true
+            elif echo "$ptype" | grep -qi "ext"; then
+              mkdir -p "mnt/$pname"
+              sudo mount -o loop,ro "$img" "mnt/$pname" 2>/dev/null || true
+            fi
+
+            if [ -d "mnt/$pname" ]; then
+              find "mnt/$pname" -maxdepth 4 \( -name "build.prop" -o -name "default.prop" -o -name "fstab*" \) -type f | while read -r pf; do
+                rel=$(echo "$pf" | sed "s|mnt/||; s|/|__|g")
+                sudo cp "$pf" "out/props/$rel" 2>/dev/null || cp "$pf" "out/props/$rel" || true
+              done
+              sudo umount "mnt/$pname" 2>/dev/null || true
+            fi
+          done
+
+          ls -lh out/props/ | tee out/props_list.txt
+
+      - name: Upload full report & build.props
         uses: actions/upload-artifact@v4
         with:
-          name: beta5-inspect-report
+          name: beta5-full-report
           path: work/out/
           retention-days: 7
