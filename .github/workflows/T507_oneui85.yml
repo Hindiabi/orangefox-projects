@@ -1,0 +1,192 @@
+name: Patch One UI 8.5 (SM-T500 -> SM-T507)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: "T500 One UI 8.5 (.tar.md5 veya .zip) indirme URL'si (Drive/direct)"
+        required: true
+        type: string
+      inspect_only:
+        description: "Sadece icerigi analiz et (degisiklik yapma, onerilen ilk calistirma)"
+        required: false
+        default: true
+        type: boolean
+      enable_debug_adb:
+        description: "build.prop icine erken ADB (ro.adb.secure=0, mtp,adb) ekle"
+        required: false
+        default: true
+        type: boolean
+      skip_setupwizard:
+        description: "SetupWizard devre disi birak (ro.setupwizard.mode=DISABLED)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  patch-t507:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check disk space
+        run: df -h
+
+      - name: Install required tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl wget unzip p7zip-full lz4 file \
+            android-sdk-libsparse-utils \
+            erofs-utils e2fsprogs \
+            python3-pip python3-venv \
+            cpio tar jq
+          python3 -m pip install --break-system-packages --quiet gdown
+
+      - name: Download lpunpack & lpmake (Android OTA tools)
+        run: |
+          mkdir -p "$HOME/bin"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git clone --depth=1 https://github.com/unix3dgforce/lpunpack.git /tmp/lpunpack || true
+          if command -v lpunpack >/dev/null 2>&1; then
+            echo "lpunpack already installed"
+          else
+            sudo apt-get install -y g++ make zlib1g-dev || true
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/LonelyFool/lpunpack_and_lpmake/master/bin/lpunpack" -o "$HOME/bin/lpunpack" || true
+          curl -fsSL "https://raw.githubusercontent.com/LonelyFool/lpunpack_and_lpmake/master/bin/lpmake" -o "$HOME/bin/lpmake" || true
+          chmod +x "$HOME/bin/lpunpack" "$HOME/bin/lpmake" 2>/dev/null || true
+          ls -la "$HOME/bin"
+
+      - name: Download T500 port archive
+        env:
+          ROM_URL: ${{ github.event.inputs.rom_url }}
+        run: |
+          mkdir -p work/dl work/tar work/super work/mnt work/out
+          cd work/dl
+          if echo "$ROM_URL" | grep -qE "drive\.google\.com"; then
+            gdown --fuzzy "$ROM_URL" -O port_archive
+          else
+            curl -L --fail --retry 3 -o port_archive "$ROM_URL"
+          fi
+          ls -lh port_archive
+          file port_archive
+
+      - name: Extract archive & list tar contents
+        run: |
+          cd work
+          MIME=$(file -b --mime-type dl/port_archive)
+          echo "Detected MIME: $MIME"
+          if [ "$MIME" = "application/zip" ]; then
+            unzip -o dl/port_archive -d tar/
+          elif [ "$MIME" = "application/x-7z-compressed" ]; then
+            7z x dl/port_archive -otar/
+          else
+            mv dl/port_archive tar/port.tar.md5
+          fi
+
+          echo "=== Extracted files ==="
+          find tar/ -maxdepth 2 -type f -exec ls -lh {} \;
+
+          TAR_FILE=$(find tar/ -maxdepth 2 -type f \( -name "*.tar.md5" -o -name "*.tar" \) | head -n 1)
+          if [ -n "$TAR_FILE" ]; then
+            echo "TAR_FILE=$TAR_FILE" >> "$GITHUB_ENV"
+            echo "=== Contents of $TAR_FILE ==="
+            tar -tf "$TAR_FILE" | tee out/tar_contents.txt
+          else
+            echo "::error::No .tar or .tar.md5 file found!"
+            exit 1
+          fi
+
+      - name: Unpack tar & inspect image formats
+        run: |
+          mkdir -p work/imgs
+          tar -xf "$TAR_FILE" -C work/imgs
+          cd work/imgs
+
+          # Decompress any .lz4 images so we can inspect them
+          for f in *.lz4; do
+            [ -f "$f" ] || continue
+            echo "Decompressing $f..."
+            lz4 -d -f "$f" "${f%.lz4}"
+          done
+
+          echo "=== Image files & formats ==="
+          for f in *.img *.bin; do
+            [ -f "$f" ] || continue
+            echo "--- $f ($(du -h "$f" | cut -f1)) ---"
+            file "$f"
+          done | tee ../out/image_info.txt
+
+      - name: Inspect super.img partitions (if present)
+        run: |
+          if [ -f work/imgs/super.img ]; then
+            cd work
+            TYPE=$(file -b imgs/super.img)
+            if echo "$TYPE" | grep -qi "sparse"; then
+              echo "Converting sparse super.img -> raw super.raw.img"
+              simg2img imgs/super.img super/super.raw.img
+            else
+              cp imgs/super.img super/super.raw.img
+            fi
+            if [ -x "$HOME/bin/lpunpack" ] && [ -s "$HOME/bin/lpunpack" ]; then
+              "$HOME/bin/lpunpack" super/super.raw.img super/parts/
+              echo "=== super.img partitions ==="
+              for p in super/parts/*.img; do
+                [ -f "$p" ] || continue
+                echo "--- $(basename "$p") ($(du -h "$p" | cut -f1)) ---"
+                file "$p"
+              done | tee out/super_partitions.txt
+            else
+              echo "lpunpack binary unavailable; skipping super unpack."
+            fi
+          fi
+
+      - name: Patch props (only when inspect_only=false & ext4 detected)
+        if: ${{ github.event.inputs.inspect_only == 'false' }}
+        run: |
+          mkdir -p work/mnt/part
+          PATCH_LOG="work/out/patch_log.txt"
+          echo "Patch run started" > "$PATCH_LOG"
+
+          TARGET_IMG=""
+          for candidate in work/super/parts/system.img work/imgs/system.img; do
+            if [ -f "$candidate" ]; then
+              TARGET_IMG="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$TARGET_IMG" ]; then
+            echo "system.img not found separately; review artifact report first." | tee -a "$PATCH_LOG"
+            exit 0
+          fi
+
+          PTYPE=$(file -b "$TARGET_IMG")
+          echo "system.img type: $PTYPE" | tee -a "$PATCH_LOG"
+
+          if echo "$PTYPE" | grep -qi "ext"; then
+            sudo mount -o loop,rw "$TARGET_IMG" work/mnt/part
+            PROP=$(find work/mnt/part -maxdepth 3 -name "build.prop" | head -n 1)
+            if [ -n "$PROP" ]; then
+              echo "Patching $PROP" | tee -a "$PATCH_LOG"
+              if [ "${{ github.event.inputs.enable_debug_adb }}" = "true" ]; then
+                printf "\n# T507 debug props\nro.debuggable=1\nro.adb.secure=0\npersist.sys.usb.config=mtp,adb\n" | sudo tee -a "$PROP" >/dev/null
+                echo "Added early ADB props" | tee -a "$PATCH_LOG"
+              fi
+              if [ "${{ github.event.inputs.skip_setupwizard }}" = "true" ]; then
+                printf "\nro.setupwizard.mode=DISABLED\n" | sudo tee -a "$PROP" >/dev/null
+                echo "Added ro.setupwizard.mode=DISABLED" | tee -a "$PATCH_LOG"
+              fi
+            fi
+            sudo umount work/mnt/part
+          else
+            echo "system.img is EROFS/non-ext4; review inspect report to use mkfs.erofs repack safely." | tee -a "$PATCH_LOG"
+          fi
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: t507-oneui85-report
+          path: work/out/
+          retention-days: 7
