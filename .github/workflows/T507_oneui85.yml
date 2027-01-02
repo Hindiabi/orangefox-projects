@@ -59,18 +59,13 @@ jobs:
           ls -la "$HOME/bin"
 
       - name: Download T500 port archive
-        env:
-          ROM_URL: ${{ github.event.inputs.rom_url }}
         run: |
           mkdir -p work/dl work/tar work/super work/mnt work/out
           cd work/dl
-          if echo "$ROM_URL" | grep -qE "drive\.google\.com"; then
-            gdown --fuzzy "$ROM_URL" -O port_archive
-          else
-            curl -L --fail --retry 3 -o port_archive "$ROM_URL"
-          fi
+          gdown 1YHC7b1_e04E2P4dtghDixhw1QA8fXiPr -O port_archive
           ls -lh port_archive
           file port_archive
+
 
       - name: Extract archive & list tar contents
         run: |
